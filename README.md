@@ -1,0 +1,102 @@
+# data-dog
+
+Scrapes current prices from ricardo.ch categories, keeps them in SQLite, and exposes a small
+HTTP API that other agents can query.
+
+## Quick start
+
+```bash
+uv sync
+uv run data-dog sync-categories                  # ~1700 categories + ricardo's item counts (2 requests)
+uv run data-dog scrape agrar-forst-bauen-79574   # crawl one category incl. sub-categories (~8 min for 28k items)
+uv run data-dog serve                            # API on http://127.0.0.1:8000, docs at /docs
+uv run data-dog watch agrar-forst-bauen-79574 --every 3600   # re-crawl hourly, forever
+```
+
+Find slugs with `curl 'localhost:8000/categories?q=laptop'` after `sync-categories`, or copy them
+from a ricardo.ch URL (`/de/c/<slug>/`).
+
+## API
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /listings` | filter by `category_id` (subtree by default), `type=auction\|buy_now`, `min_price`, `max_price`, `q`, `condition`, `ending_before`, `seen_after`, `status`; sort by price / ending soon / newest / most bids; paginated |
+| `GET /listings/{id}` | one listing |
+| `GET /listings/{id}/history` | price observations over time |
+| `GET /categories` | search categories (`q`, `parent_id`, `scraped_only`) |
+| `GET /categories/{id}/stats` | count / min / max / mean / median of current prices, split auction vs buy-now |
+| `POST /scrape/{slug}` | queue a crawl (one runs at a time) |
+| `GET /runs`, `GET /runs/{id}` | crawl history and status |
+| `GET /health` | row counts and last run time |
+
+`current_price` is the running bid for auctions and the fixed price otherwise. All prices are CHF.
+
+## How it works
+
+**Access.** ricardo.ch fronts everything with a Cloudflare managed challenge: plain `curl`,
+`requests` and headless Chromium all get a captcha page. `curl_cffi` impersonating Chrome's TLS
+fingerprint passes it with no JavaScript, so the scraper is plain HTTP at ~1 request/second
+(20 back-to-back requests were fine; harder limits are unknown, keep `DATADOG_MIN_REQUEST_INTERVAL`
+at 1.0 or above).
+
+**Data source.** Category pages are Next.js app-router pages. The HTML embeds the full search
+response inside the React Server Component stream (`self.__next_f.push(...)`) as a dehydrated
+react-query entry with key `srp-data`. It contains, per page:
+
+* 60 articles with `id, title, categoryId, bidPrice, buyNowPrice, hasAuction, hasBuyNow,
+  bidsCount, startDate, endDate, conditionKey, sellerId, isPromo`;
+* `totalArticlesCount`, `config.pageSize` (60), `config.backendPageLimit` (1000 pages);
+* the breadcrumb path with each ancestor's direct children;
+* item counts for every category on the site (`categoryCounts`, ~1700 entries).
+
+So there is no need to open item pages, and no undocumented JSON API to depend on. Parsing lives in
+`src/data_dog/ricardo/parser.py`; if ricardo changes its frontend, that is the file to fix.
+
+**Pagination.** `?page=N` works up to the backend limit of 1000 pages x 60 = 60'000 items per
+query. A category page includes items of all sub-categories. The crawler pages until an empty page
+or the limit; if a category reports more than 60'000 items it recurses into its children instead
+(the children's counts come for free from page 1). Sort parameters are not exposed in the payload
+and guessed values had no effect, so crawls are always complete passes.
+
+**Filters** known to work as URL parameters: `offer_type=auction|fixed_price`,
+`item_condition=new_original_package|new_see_description|used|defekt|antik`,
+`seller_type=individual|professionnal`.
+
+**Storage.** SQLite in WAL mode (`data-dog.db`, override with `DATADOG_DB_PATH`) so the API can
+read while a crawl writes.
+
+* `listings`: one row per ricardo id with the latest values, `current_price`, and a `status`
+  (`active` seen in the last crawl of its category; `ended` missing and past its end date;
+  `gone` missing but not yet due, i.e. bought now or withdrawn).
+* `price_observations`: append-only; a row on first sight and whenever bid, buy-now price or
+  bid count changes. Re-crawls of unchanged listings add nothing.
+* `categories`: tree + ricardo's counts, filled from the sitemaps and lazily from breadcrumbs.
+* `scrape_runs`: one row per crawl with counters and errors.
+
+## Layout
+
+```
+src/data_dog/
+  config.py          settings (env prefix DATADOG_)
+  ricardo/           HTTP client (curl_cffi) + page parser + pydantic models
+  db/                SQLAlchemy models + session
+  scraper/crawler.py category crawl, subtree split, upserts, close-out of missing listings
+  api/app.py         FastAPI
+  cli.py             data-dog sync-categories | discover | scrape | watch | serve
+tests/               parser tests on a real page fixture, crawler + API tests with a fake client
+```
+
+## Sizing
+
+Whole site is roughly 4 million listings (sum of root category counts), i.e. ~70'000 pages or
+about 20 hours at 1 request/second, so a full-site crawl is a daily job at best. Single categories
+are cheap: 28'000 items take about 8 minutes. Pick the categories you care about and `watch` them.
+
+## Not done yet / next steps
+
+* Scheduler beyond the `watch` loop (systemd timer or cron calling `data-dog scrape`).
+* Incremental refresh: without a working sort parameter every refresh is a full pass. Splitting a
+  crawl by `offer_type=auction` lets auctions be refreshed more often than fixed-price items.
+* Auth / rate limiting on the API if it is exposed beyond localhost.
+* Category tree is only complete for subtrees you have crawled or run `discover` on; `parent_id`
+  is unknown for sitemap-only rows.

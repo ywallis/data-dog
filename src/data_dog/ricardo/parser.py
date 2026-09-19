@@ -1,0 +1,118 @@
+"""Extract the search result data that ricardo.ch's Next.js app embeds in category pages.
+
+ricardo.ch renders category pages with the Next.js app router. The server streams the React
+Server Component payload into the HTML as a series of ``self.__next_f.push([1, "..."])`` calls.
+Inside that payload sits a dehydrated react-query cache; the entry with query key ``srp-data``
+is the complete search response: 60 articles per page, total count, filter facets and item
+counts for every category. We never need to touch the individual listing pages.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from .models import Article, CategoryNode, SrpPage
+
+_PUSH_RE = re.compile(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)')
+_QUERIES_RE = re.compile(r'"queries":\[')
+
+
+class ParseError(RuntimeError):
+    pass
+
+
+def extract_rsc_payload(html: str) -> str:
+    """Join the JS-string chunks of the RSC stream back into one text blob."""
+    parts = _PUSH_RE.findall(html)
+    if not parts:
+        raise ParseError("no __next_f payload found (challenge page or layout change?)")
+    return "".join(json.loads(f'"{p}"') for p in parts)
+
+
+def _object_at(text: str, start: int) -> str:
+    """Return the balanced ``{...}`` JSON object starting at ``start``."""
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        c = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    raise ParseError("unbalanced JSON object in payload")
+
+
+def iter_dehydrated_queries(payload: str):
+    """Yield every react-query cache entry (``{"state": ..., "queryKey": [...]}``) in the payload."""
+    for m in _QUERIES_RE.finditer(payload):
+        k = m.end()
+        while k < len(payload) and payload[k] == "{":
+            obj = _object_at(payload, k)
+            k += len(obj)
+            if k < len(payload) and payload[k] == ",":
+                k += 1
+            try:
+                yield json.loads(obj)
+            except json.JSONDecodeError:
+                continue
+
+
+def find_srp_data(payload: str) -> dict[str, Any]:
+    for q in iter_dehydrated_queries(payload):
+        key = q.get("queryKey") or []
+        if key and key[0] == "srp-data":
+            data = (q.get("state") or {}).get("data")
+            if isinstance(data, dict) and "articles" in data:
+                return data
+    raise ParseError("srp-data query not found in payload")
+
+
+def parse_srp_data(data: dict[str, Any], slug: str, page: int) -> SrpPage:
+    config = data.get("config") or {}
+    crumbs_raw = data.get("categoryBreadcrumbs") or []
+    breadcrumbs: list[CategoryNode] = []
+    parent: int | None = None
+    for c in crumbs_raw:
+        node = CategoryNode(categoryId=c["categoryId"], name=c["name"], slug=c["slug"], parent_id=parent)
+        breadcrumbs.append(node)
+        parent = node.category_id
+    children: list[CategoryNode] = []
+    if crumbs_raw:
+        me = crumbs_raw[-1]
+        children = [
+            CategoryNode(categoryId=ch["categoryId"], name=ch["name"], slug=ch["slug"], parent_id=me["categoryId"])
+            for ch in me.get("children") or []
+        ]
+    counts = {int(c["id"]): int(c["count"]) for c in data.get("categoryCounts") or [] if c.get("id") is not None}
+    for node in breadcrumbs + children:
+        node.count = counts.get(node.category_id)
+    return SrpPage(
+        slug=slug,
+        page=page,
+        page_size=int(config.get("pageSize") or 60),
+        backend_page_limit=int(config.get("backendPageLimit") or 1000),
+        total_articles_count=int(data.get("totalArticlesCount") or 0),
+        articles=[Article.model_validate(a) for a in data.get("articles") or []],
+        breadcrumbs=breadcrumbs,
+        children=children,
+        category_counts=counts,
+    )
+
+
+def parse_srp_html(html: str, slug: str, page: int = 1) -> SrpPage:
+    return parse_srp_data(find_srp_data(extract_rsc_payload(html)), slug, page)

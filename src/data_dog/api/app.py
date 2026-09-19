@@ -1,0 +1,317 @@
+"""Query API for agents. Read-only except for triggering scrapes.
+
+Run with ``data-dog serve``; interactive docs at ``/docs`` and the schema at ``/openapi.json``.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Literal
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy import func, select
+
+from ..db import Category, Listing, PriceObservation, ScrapeRun, get_session, init_db
+from ..scraper import Crawler
+
+log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------- response models
+
+
+class CategoryOut(BaseModel):
+    id: int
+    name: str | None
+    slug: str
+    parent_id: int | None
+    item_count: int | None
+    last_scraped_at: datetime | None
+    url: str
+
+
+class ListingOut(BaseModel):
+    id: str
+    title: str
+    category_id: int
+    url: str
+    current_price: float | None
+    bid_price: float | None
+    buy_now_price: float | None
+    bids_count: int
+    has_auction: bool
+    has_buy_now: bool
+    condition: str | None
+    seller_id: str | None
+    start_date: datetime | None
+    end_date: datetime | None
+    first_seen_at: datetime
+    last_seen_at: datetime
+    status: str
+
+
+class ListingsPage(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    items: list[ListingOut]
+
+
+class ObservationOut(BaseModel):
+    observed_at: datetime
+    bid_price: float | None
+    buy_now_price: float | None
+    bids_count: int
+
+
+class PriceStats(BaseModel):
+    count: int
+    min: float | None
+    max: float | None
+    mean: float | None
+    median: float | None
+
+
+class CategoryStats(BaseModel):
+    category_id: int
+    include_subcategories: bool
+    status: str
+    all: PriceStats
+    auction: PriceStats
+    buy_now: PriceStats
+
+
+class RunOut(BaseModel):
+    id: int
+    slug: str
+    category_id: int | None
+    status: str
+    started_at: datetime
+    finished_at: datetime | None
+    pages_fetched: int
+    items_seen: int
+    items_new: int
+    items_changed: int
+    items_closed: int
+    reported_total: int | None
+    error: str | None
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def _listing_out(row: Listing) -> ListingOut:
+    return ListingOut(
+        id=row.id, title=row.title, category_id=row.category_id, url=row.url,
+        current_price=row.current_price, bid_price=row.bid_price, buy_now_price=row.buy_now_price,
+        bids_count=row.bids_count, has_auction=row.has_auction, has_buy_now=row.has_buy_now,
+        condition=row.condition, seller_id=row.seller_id, start_date=row.start_date, end_date=row.end_date,
+        first_seen_at=row.first_seen_at, last_seen_at=row.last_seen_at, status=row.status,
+    )
+
+
+def _category_out(c: Category) -> CategoryOut:
+    return CategoryOut(id=c.id, name=c.name, slug=c.slug, parent_id=c.parent_id, item_count=c.item_count,
+                       last_scraped_at=c.last_scraped_at, url=f"https://www.ricardo.ch/de/c/{c.slug}/")
+
+
+def _subtree_ids(session, root_id: int) -> set[int]:
+    ids = {root_id}
+    frontier = [root_id]
+    while frontier:
+        rows = session.scalars(select(Category.id).where(Category.parent_id.in_(frontier))).all()
+        frontier = [r for r in rows if r not in ids]
+        ids.update(frontier)
+    return ids
+
+
+def _stats(prices: list[float]) -> PriceStats:
+    if not prices:
+        return PriceStats(count=0, min=None, max=None, mean=None, median=None)
+    s = sorted(prices)
+    n = len(s)
+    median = s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+    return PriceStats(count=n, min=s[0], max=s[-1], mean=sum(s) / n, median=median)
+
+
+_scrape_lock = threading.Lock()  # one crawl at a time; be polite to ricardo
+
+
+def _run_crawl(slug: str) -> None:
+    with _scrape_lock:
+        try:
+            Crawler().crawl_category(slug)
+        except Exception:  # the run row records the error
+            log.exception("crawl of %s failed", slug)
+
+
+# ---------------------------------------------------------------- app
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    init_db()
+    yield
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="data-dog",
+        version="0.1.0",
+        description="Current bid / buy-now prices for ricardo.ch categories. Prices are CHF.",
+        lifespan=_lifespan,
+    )
+
+    @app.get("/health")
+    def health() -> dict:
+        with get_session() as s:
+            return {
+                "ok": True,
+                "listings": s.scalar(select(func.count()).select_from(Listing)),
+                "active_listings": s.scalar(select(func.count()).select_from(Listing).where(Listing.status == "active")),
+                "categories": s.scalar(select(func.count()).select_from(Category)),
+                "last_run_finished_at": s.scalar(select(func.max(ScrapeRun.finished_at))),
+            }
+
+    @app.get("/categories", response_model=list[CategoryOut])
+    def list_categories(
+        q: str | None = Query(None, description="substring match on name or slug"),
+        parent_id: int | None = Query(None, description="only direct children of this category; 0 = roots"),
+        scraped_only: bool = Query(False, description="only categories that have been crawled at least once"),
+        limit: int = Query(200, le=2000),
+    ):
+        with get_session() as s:
+            stmt = select(Category)
+            if q:
+                stmt = stmt.where((Category.name.ilike(f"%{q}%")) | (Category.slug.ilike(f"%{q}%")))
+            if parent_id is not None:
+                stmt = stmt.where(Category.parent_id.is_(None) if parent_id == 0 else Category.parent_id == parent_id)
+            if scraped_only:
+                stmt = stmt.where(Category.last_scraped_at.is_not(None))
+            stmt = stmt.order_by(Category.item_count.desc().nulls_last()).limit(limit)
+            return [_category_out(c) for c in s.scalars(stmt)]
+
+    @app.get("/categories/{category_id}", response_model=CategoryOut)
+    def get_category(category_id: int):
+        with get_session() as s:
+            c = s.get(Category, category_id)
+            if c is None:
+                raise HTTPException(404, "unknown category")
+            return _category_out(c)
+
+    @app.get("/categories/{category_id}/stats", response_model=CategoryStats)
+    def category_stats(
+        category_id: int,
+        include_subcategories: bool = True,
+        status: Literal["active", "ended", "gone", "any"] = "active",
+    ):
+        with get_session() as s:
+            ids = _subtree_ids(s, category_id) if include_subcategories else {category_id}
+            stmt = select(Listing.has_auction, Listing.current_price).where(
+                Listing.category_id.in_(ids), Listing.current_price.is_not(None)
+            )
+            if status != "any":
+                stmt = stmt.where(Listing.status == status)
+            rows = s.execute(stmt).all()
+        auction = [p for is_auction, p in rows if is_auction]
+        buy_now = [p for is_auction, p in rows if not is_auction]
+        return CategoryStats(
+            category_id=category_id, include_subcategories=include_subcategories, status=status,
+            all=_stats(auction + buy_now), auction=_stats(auction), buy_now=_stats(buy_now),
+        )
+
+    @app.get("/listings", response_model=ListingsPage)
+    def list_listings(
+        category_id: int | None = None,
+        include_subcategories: bool = True,
+        status: Literal["active", "ended", "gone", "any"] = "active",
+        type: Literal["auction", "buy_now", "any"] = Query("any", description="auction = has bids/auction; buy_now = fixed price available"),
+        min_price: float | None = None,
+        max_price: float | None = None,
+        q: str | None = Query(None, description="substring match on title"),
+        condition: str | None = None,
+        ending_before: datetime | None = None,
+        seen_after: datetime | None = Query(None, description="only listings observed after this time"),
+        sort: Literal["price_asc", "price_desc", "ending_soon", "newest", "most_bids"] = "ending_soon",
+        limit: int = Query(100, le=1000),
+        offset: int = Query(0, ge=0),
+    ):
+        with get_session() as s:
+            stmt = select(Listing)
+            if category_id is not None:
+                ids = _subtree_ids(s, category_id) if include_subcategories else {category_id}
+                stmt = stmt.where(Listing.category_id.in_(ids))
+            if status != "any":
+                stmt = stmt.where(Listing.status == status)
+            if type == "auction":
+                stmt = stmt.where(Listing.has_auction.is_(True))
+            elif type == "buy_now":
+                stmt = stmt.where(Listing.has_buy_now.is_(True))
+            if min_price is not None:
+                stmt = stmt.where(Listing.current_price >= min_price)
+            if max_price is not None:
+                stmt = stmt.where(Listing.current_price <= max_price)
+            if q:
+                stmt = stmt.where(Listing.title.ilike(f"%{q}%"))
+            if condition:
+                stmt = stmt.where(Listing.condition == condition)
+            if ending_before:
+                stmt = stmt.where(Listing.end_date <= ending_before)
+            if seen_after:
+                stmt = stmt.where(Listing.last_seen_at >= seen_after)
+            total = s.scalar(select(func.count()).select_from(stmt.subquery()))
+            order = {
+                "price_asc": Listing.current_price.asc().nulls_last(),
+                "price_desc": Listing.current_price.desc().nulls_last(),
+                "ending_soon": Listing.end_date.asc().nulls_last(),
+                "newest": Listing.start_date.desc().nulls_last(),
+                "most_bids": Listing.bids_count.desc(),
+            }[sort]
+            rows = s.scalars(stmt.order_by(order, Listing.id).limit(limit).offset(offset)).all()
+            return ListingsPage(total=total or 0, limit=limit, offset=offset, items=[_listing_out(r) for r in rows])
+
+    @app.get("/listings/{listing_id}", response_model=ListingOut)
+    def get_listing(listing_id: str):
+        with get_session() as s:
+            row = s.get(Listing, listing_id)
+            if row is None:
+                raise HTTPException(404, "unknown listing")
+            return _listing_out(row)
+
+    @app.get("/listings/{listing_id}/history", response_model=list[ObservationOut])
+    def listing_history(listing_id: str):
+        with get_session() as s:
+            if s.get(Listing, listing_id) is None:
+                raise HTTPException(404, "unknown listing")
+            rows = s.scalars(
+                select(PriceObservation).where(PriceObservation.listing_id == listing_id).order_by(PriceObservation.observed_at)
+            ).all()
+            return [ObservationOut(observed_at=r.observed_at, bid_price=r.bid_price, buy_now_price=r.buy_now_price, bids_count=r.bids_count) for r in rows]
+
+    @app.post("/scrape/{slug}", status_code=202)
+    def trigger_scrape(slug: str, background: BackgroundTasks):
+        """Queue a crawl of a category slug, e.g. ``agrar-forst-bauen-79574``. Crawls run one at a time."""
+        background.add_task(_run_crawl, slug)
+        return {"queued": slug}
+
+    @app.get("/runs", response_model=list[RunOut])
+    def list_runs(limit: int = Query(50, le=500)):
+        with get_session() as s:
+            rows = s.scalars(select(ScrapeRun).order_by(ScrapeRun.id.desc()).limit(limit)).all()
+            return [RunOut.model_validate(r, from_attributes=True) for r in rows]
+
+    @app.get("/runs/{run_id}", response_model=RunOut)
+    def get_run(run_id: int):
+        with get_session() as s:
+            r = s.get(ScrapeRun, run_id)
+            if r is None:
+                raise HTTPException(404, "unknown run")
+            return RunOut.model_validate(r, from_attributes=True)
+
+    return app
+
+
+app = create_app()

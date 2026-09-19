@@ -1,0 +1,103 @@
+"""End-to-end without network: a fake client serves the fixture page, then we query the API."""
+
+from datetime import UTC, datetime, timedelta
+
+from fastapi.testclient import TestClient
+
+from data_dog.ricardo import parse_srp_html
+from data_dog.scraper import Crawler
+
+
+class FakeClient:
+    def __init__(self, html: str):
+        self.page = parse_srp_html(html, slug="agrar-forst-bauen-79574")
+        self.calls = 0
+
+    def fetch_category_page(self, slug, page=1, **params):
+        self.calls += 1
+        p = self.page.model_copy(update={"page": page})
+        if page == 1:
+            return p
+        return p.model_copy(update={"articles": []})  # page 2 is empty -> pagination stops
+
+
+def _crawl(category_html):
+    client = FakeClient(category_html)
+    crawler = Crawler(client=client, progress=lambda m: None)
+    run_id = crawler.crawl_category("agrar-forst-bauen-79574")
+    return client, run_id
+
+
+def test_crawl_persists_listings_and_observations(tmp_db, category_html):
+    from sqlalchemy import func, select
+
+    from data_dog.db import Listing, PriceObservation, ScrapeRun, get_session
+
+    client, run_id = _crawl(category_html)
+    assert client.calls == 2
+    with get_session() as s:
+        run = s.get(ScrapeRun, run_id)
+        assert run.status == "done" and run.items_new == 60 and run.pages_fetched == 2
+        assert s.scalar(select(func.count()).select_from(Listing)) == 60
+        assert s.scalar(select(func.count()).select_from(PriceObservation)) == 60
+
+    # second crawl with identical data: nothing new, nothing changed, no new observations
+    crawler = Crawler(client=client, progress=lambda m: None)
+    run2 = crawler.crawl_category("agrar-forst-bauen-79574")
+    with get_session() as s:
+        run = s.get(ScrapeRun, run2)
+        assert run.items_new == 0 and run.items_changed == 0
+        assert s.scalar(select(func.count()).select_from(PriceObservation)) == 60
+
+
+def test_price_change_adds_observation_and_missing_listing_is_closed(tmp_db, category_html):
+    from sqlalchemy import select
+
+    from data_dog.db import Listing, PriceObservation, get_session
+
+    client, _ = _crawl(category_html)
+    victim = client.page.articles[0]
+    dropped = client.page.articles[1]
+    bumped = victim.model_copy(update={"bid_price": (victim.bid_price or 0) + 10, "bids_count": victim.bids_count + 1})
+    expired = dropped.model_copy(update={"end_date": datetime.now(UTC) - timedelta(days=1)})
+    # crawl 2: the dropped listing shows up one last time with an expired end date
+    client.page = client.page.model_copy(update={"articles": [bumped, expired] + client.page.articles[2:]})
+    Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
+    # crawl 3: dropped listing is missing -> must be closed as ended
+    client.page = client.page.model_copy(update={"articles": [bumped] + client.page.articles[2:]})
+    Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
+    with get_session() as s:
+        obs = s.scalars(select(PriceObservation).where(PriceObservation.listing_id == victim.id)).all()
+        assert len(obs) == 2 and obs[-1].bids_count == victim.bids_count + 1
+        assert s.get(Listing, dropped.id).status == "ended"
+        assert s.get(Listing, victim.id).status == "active"
+
+
+def test_api_queries(tmp_db, category_html):
+    from data_dog.api import create_app
+
+    _crawl(category_html)
+    api = TestClient(create_app())
+    h = api.get("/health").json()
+    assert h["ok"] and h["active_listings"] == 60
+
+    r = api.get("/listings", params={"category_id": 79574, "limit": 5, "sort": "price_asc"}).json()
+    assert r["total"] == 60 and len(r["items"]) == 5
+    prices = [i["current_price"] for i in r["items"]]
+    assert prices == sorted(prices)
+    item = r["items"][0]
+    assert item["url"].endswith(f"/a/{item['id']}/")
+
+    hist = api.get(f"/listings/{item['id']}/history").json()
+    assert len(hist) == 1
+
+    stats = api.get("/categories/79574/stats").json()
+    assert stats["all"]["count"] == 60 and stats["all"]["min"] == prices[0]
+
+    auctions = api.get("/listings", params={"type": "auction"}).json()
+    assert all(i["has_auction"] for i in auctions["items"])
+
+    cats = api.get("/categories", params={"parent_id": 79574}).json()
+    assert len(cats) > 10
+
+    assert api.get("/listings/does-not-exist").status_code == 404

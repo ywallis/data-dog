@@ -1,0 +1,102 @@
+"""Storage schema.
+
+* ``categories``          the ricardo category tree, with the item counts ricardo reports.
+* ``listings``            current state of every listing we have seen (one row per ricardo id).
+* ``price_observations``  append-only history; a row is written when a listing is first seen and
+                          whenever its bid / buy-now price or bid count changes.
+* ``scrape_runs``         one row per crawl of a category, for monitoring and staleness checks.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Category(Base):
+    __tablename__ = "categories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str | None] = mapped_column(String)
+    slug: Mapped[str] = mapped_column(String, unique=True, index=True)
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("categories.id"), index=True)
+    # item count as reported by ricardo (includes sub-categories)
+    item_count: Mapped[int | None] = mapped_column(Integer)
+    counts_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_scraped_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # True once we have fetched this category's page and therefore know its direct children
+    children_known: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class Listing(Base):
+    __tablename__ = "listings"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # ricardo article id
+    title: Mapped[str] = mapped_column(Text)
+    category_id: Mapped[int] = mapped_column(Integer, index=True)
+    seller_id: Mapped[str | None] = mapped_column(String)
+    condition: Mapped[str | None] = mapped_column(String)
+    has_auction: Mapped[bool] = mapped_column(Boolean, default=False)
+    has_buy_now: Mapped[bool] = mapped_column(Boolean, default=False)
+    bid_price: Mapped[float | None] = mapped_column(Float)
+    buy_now_price: Mapped[float | None] = mapped_column(Float)
+    bids_count: Mapped[int] = mapped_column(Integer, default=0)
+    # bid_price for auctions, else buy_now_price; denormalised so the API can filter/sort on it
+    current_price: Mapped[float | None] = mapped_column(Float, index=True)
+    start_date: Mapped[datetime | None] = mapped_column(DateTime)
+    end_date: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    # active: seen in the latest crawl of its category
+    # ended: not seen any more and end_date has passed
+    # gone:  not seen any more although end_date is in the future (bought now / withdrawn)
+    status: Mapped[str] = mapped_column(String, default="active", index=True)
+    is_promo: Mapped[bool] = mapped_column(Boolean, default=False)
+    image: Mapped[str | None] = mapped_column(Text)
+
+    observations: Mapped[list["PriceObservation"]] = relationship(back_populates="listing", cascade="all, delete-orphan")
+
+    @property
+    def url(self) -> str:
+        return f"https://www.ricardo.ch/de/a/{self.id}/"
+
+
+Index("ix_listings_category_status", Listing.category_id, Listing.status)
+
+
+class PriceObservation(Base):
+    __tablename__ = "price_observations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    listing_id: Mapped[str] = mapped_column(ForeignKey("listings.id", ondelete="CASCADE"), index=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    bid_price: Mapped[float | None] = mapped_column(Float)
+    buy_now_price: Mapped[float | None] = mapped_column(Float)
+    bids_count: Mapped[int] = mapped_column(Integer, default=0)
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("scrape_runs.id"))
+
+    listing: Mapped[Listing] = relationship(back_populates="observations")
+
+
+class ScrapeRun(Base):
+    __tablename__ = "scrape_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    category_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    slug: Mapped[str] = mapped_column(String)
+    started_at: Mapped[datetime] = mapped_column(DateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+    status: Mapped[str] = mapped_column(String, default="running")  # running | done | failed
+    pages_fetched: Mapped[int] = mapped_column(Integer, default=0)
+    items_seen: Mapped[int] = mapped_column(Integer, default=0)
+    items_new: Mapped[int] = mapped_column(Integer, default=0)
+    items_changed: Mapped[int] = mapped_column(Integer, default=0)
+    items_closed: Mapped[int] = mapped_column(Integer, default=0)
+    reported_total: Mapped[int | None] = mapped_column(Integer)
+    error: Mapped[str | None] = mapped_column(Text)
