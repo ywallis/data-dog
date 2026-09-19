@@ -38,12 +38,23 @@ class RicardoClient:
         self.base_url = (base_url or settings.base_url).rstrip("/")
         self.locale = locale or settings.locale
         self.min_interval = settings.min_request_interval if min_interval is None else min_interval
-        self._session = requests.Session(
-            impersonate=impersonate or settings.impersonate,
-            headers={"Accept-Language": f"{self.locale}-CH,{self.locale};q=0.9,en;q=0.5"},
-        )
+        self._impersonate = impersonate or settings.impersonate
+        self._session = self._new_session()
+        self._requests_in_session = 0
         self._lock = threading.Lock()
         self._last_request = 0.0
+
+    def _new_session(self) -> requests.Session:
+        return requests.Session(
+            impersonate=self._impersonate,
+            headers={"Accept-Language": f"{self.locale}-CH,{self.locale};q=0.9,en;q=0.5"},
+        )
+
+    def rotate_session(self, reason: str = "") -> None:
+        log.info("starting a new session%s", f" ({reason})" if reason else "")
+        self._session.close()
+        self._session = self._new_session()
+        self._requests_in_session = 0
 
     # -- low level -------------------------------------------------------------------------
     def _throttle(self) -> None:
@@ -53,10 +64,20 @@ class RicardoClient:
                 time.sleep(wait)
             self._last_request = time.monotonic()
 
+    def _slow_down(self) -> None:
+        new = min(settings.max_request_interval, self.min_interval * settings.backoff_growth)
+        if new != self.min_interval:
+            log.info("request interval %.1fs -> %.1fs", self.min_interval, new)
+            self.min_interval = new
+
     def get(self, url: str) -> str:
         last_exc: Exception | None = None
         for attempt in range(settings.max_retries + 1):
+            if settings.session_rotate_every and self._requests_in_session >= settings.session_rotate_every:
+                self.rotate_session("scheduled")
             self._throttle()
+            self._requests_in_session += 1
+            wait = min(60.0, 2.0**attempt) + random.uniform(0, 1)
             try:
                 r = self._session.get(url, timeout=settings.request_timeout)
             except requests.RequestsError as e:  # network-level failure
@@ -67,12 +88,20 @@ class RicardoClient:
                     return r.text
                 if r.status_code == 404:
                     raise FileNotFoundError(url)
-                if r.status_code in (403, 429, 503) and ("Just a moment" in r.text or "Captcha" in r.text):
+                challenged = "Just a moment" in r.text or "Ricardo Captcha" in r.text
+                if challenged:
                     last_exc = ChallengeError(f"{r.status_code} challenge on {url}")
                 else:
                     last_exc = RuntimeError(f"HTTP {r.status_code} on {url}")
                 log.warning("%s (attempt %d)", last_exc, attempt + 1)
-            time.sleep(min(60, 2 ** attempt) + random.uniform(0, 1))
+                if r.status_code == 429 or challenged:
+                    # limits are per session: a new one is usually served right away, but also
+                    # honour Retry-After and get permanently slower so it happens less often.
+                    retry_after = r.headers.get("retry-after")
+                    wait = float(retry_after) if retry_after and retry_after.isdigit() else 15.0 * (attempt + 1)
+                    self._slow_down()
+                    self.rotate_session(f"HTTP {r.status_code}")
+            time.sleep(wait)
         assert last_exc is not None
         raise last_exc
 

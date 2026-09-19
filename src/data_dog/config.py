@@ -16,7 +16,14 @@ class Settings(BaseSettings):
     # Minimum seconds between two requests to ricardo.ch (measured: ~1 req/s is tolerated).
     min_request_interval: float = 1.0
     request_timeout: float = 30.0
-    max_retries: int = 4
+    max_retries: int = 6
+    # ricardo rate-limits per session (cookies), not per IP: after ~150 requests at 1 req/s a
+    # session gets HTTP 429 while a fresh one is served immediately. Start a new session every N
+    # requests, and whenever a 429 shows up.
+    session_rotate_every: int = 100
+    # after each 429 the request interval grows by this factor, up to the max
+    backoff_growth: float = 1.5
+    max_request_interval: float = 8.0
     # ricardo's search backend serves at most this many pages (60 items each) per query.
     backend_page_limit: int = 1000
     page_size: int = 60

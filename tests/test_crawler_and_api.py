@@ -76,13 +76,16 @@ def test_price_change_adds_observation_and_missing_listing_is_closed(tmp_db, cat
 def test_api_queries(tmp_db, category_html):
     from data_dog.api import create_app
 
-    _crawl(category_html)
+    client, _ = _crawl(category_html)
     api = TestClient(create_app())
     h = api.get("/health").json()
     assert h["ok"] and h["active_listings"] == 60
 
+    # promoted listings may come from outside the crawled subtree and are not attached to it
+    known = {79574} | {c.category_id for c in client.page.children}
+    in_subtree = sum(1 for a in client.page.articles if not a.is_promo or a.category_id in known)
     r = api.get("/listings", params={"category_id": 79574, "limit": 5, "sort": "price_asc"}).json()
-    assert r["total"] == 60 and len(r["items"]) == 5
+    assert r["total"] == in_subtree and len(r["items"]) == 5
     prices = [i["current_price"] for i in r["items"]]
     assert prices == sorted(prices)
     item = r["items"][0]
@@ -92,7 +95,7 @@ def test_api_queries(tmp_db, category_html):
     assert len(hist) == 1
 
     stats = api.get("/categories/79574/stats").json()
-    assert stats["all"]["count"] == 60 and stats["all"]["min"] == prices[0]
+    assert stats["all"]["count"] == in_subtree and stats["all"]["min"] == prices[0]
 
     auctions = api.get("/listings", params={"type": "auction"}).json()
     assert all(i["has_auction"] for i in auctions["items"])

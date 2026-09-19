@@ -35,9 +35,18 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 
 **Access.** ricardo.ch fronts everything with a Cloudflare managed challenge: plain `curl`,
 `requests` and headless Chromium all get a captcha page. `curl_cffi` impersonating Chrome's TLS
-fingerprint passes it with no JavaScript, so the scraper is plain HTTP at ~1 request/second
-(20 back-to-back requests were fine; harder limits are unknown, keep `DATADOG_MIN_REQUEST_INTERVAL`
-at 1.0 or above).
+fingerprint passes it with no JavaScript, so the scraper is plain HTTP at ~1 request/second.
+
+**Rate limits are per session, not per IP.** After roughly 150 requests at 1 request/second a
+session starts getting HTTP 429 while a brand-new session (fresh cookies) is served immediately.
+The client therefore starts a new session every 100 requests (`DATADOG_SESSION_ROTATE_EVERY`), and
+on a 429 it rotates, honours `Retry-After`, and permanently grows its request interval by 1.5x
+(up to `DATADOG_MAX_REQUEST_INTERVAL`). With that in place a 718-page crawl ran with zero 429s.
+Keep `DATADOG_MIN_REQUEST_INTERVAL` at 1.0 or above.
+
+**Resuming.** A failed run keeps everything it stored. `data-dog scrape <slug> --resume` continues
+the latest failed run of that slug from the next page, keeping its original start time so that
+listings seen before the failure are not closed as missing.
 
 **Data source.** Category pages are Next.js app-router pages. The HTML embeds the full search
 response inside the React Server Component stream (`self.__next_f.push(...)`) as a dehydrated
@@ -90,7 +99,8 @@ tests/               parser tests on a real page fixture, crawler + API tests wi
 
 Whole site is roughly 4 million listings (sum of root category counts), i.e. ~70'000 pages or
 about 20 hours at 1 request/second, so a full-site crawl is a daily job at best. Single categories
-are cheap: 28'000 items take about 8 minutes. Pick the categories you care about and `watch` them.
+are cheap: the watches category (`uhren-81990`, 43'000 items, 718 pages) takes about 12 minutes.
+Pick the categories you care about and `watch` them.
 
 ## Not done yet / next steps
 

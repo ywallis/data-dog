@@ -159,24 +159,22 @@ class Crawler:
         run.items_seen += 1
 
     def _register_leaf_categories(self, session: Session, articles: Iterable[Article], root_id: int | None) -> None:
-        """Articles sit in leaf categories we may not have seen yet. Attach unknown ones (or known
-        ones without a parent) provisionally to the crawled root so subtree queries include them.
-        The real parent is filled in as soon as a crawl or ``discover`` reaches it."""
+        """Articles may sit in category ids that appear nowhere else: not in the sitemaps, not in
+        ricardo's category counts, not as breadcrumb children (legacy leaves that ricardo still
+        assigns listings to). Attach those provisionally to the crawled root so subtree queries
+        and close-out include them. Known categories are never re-parented from here: promoted
+        listings are shown outside their own category, so an article's category is not proof of
+        a tree edge. Promoted articles are skipped for the same reason."""
         if root_id is None:
             return
-        for cid in {a.category_id for a in articles}:
-            if cid == root_id:
-                continue
-            cat = session.get(Category, cid)
-            if cat is None:
+        for cid in {a.category_id for a in articles if not a.is_promo}:
+            if cid != root_id and session.get(Category, cid) is None:
                 session.add(Category(id=cid, slug=f"unknown-{cid}", parent_id=root_id))
-            elif cat.parent_id is None:
-                cat.parent_id = root_id
 
-    def _paginate(self, slug: str, first: SrpPage, run_id: int, **params: str) -> None:
+    def _paginate(self, slug: str, first: SrpPage, run_id: int, start_page: int = 1, **params: str) -> None:
         max_pages = min(first.backend_page_limit, (first.total_articles_count // first.page_size) + 3)
-        page = first
-        n = 1
+        n = start_page
+        page = first if n == 1 else self.client.fetch_category_page(slug, n, **params)
         while True:
             now = utcnow()
             with get_session() as session:
@@ -211,14 +209,32 @@ class Crawler:
         gone = session.execute(update(Listing).where(*base).values(status="gone")).rowcount
         run.items_closed += (ended or 0) + (gone or 0)
 
-    def crawl_category(self, slug: str, **params: str) -> int:
-        """Crawl one category (and its subtree). Returns the scrape run id."""
-        started = utcnow()
+    def find_resumable_run(self, slug: str) -> ScrapeRun | None:
         with get_session() as session:
-            run = ScrapeRun(slug=slug, started_at=started)
-            session.add(run)
-            session.flush()
-            run_id = run.id
+            return session.scalars(
+                select(ScrapeRun).where(ScrapeRun.slug == slug, ScrapeRun.status == "failed").order_by(ScrapeRun.id.desc())
+            ).first()
+
+    def crawl_category(self, slug: str, resume: bool = False, **params: str) -> int:
+        """Crawl one category (and its subtree). Returns the scrape run id.
+
+        With ``resume=True`` the latest failed run of ``slug`` is continued from the page after the
+        last one it stored, keeping its original start time so listings seen earlier in that run
+        are not closed as missing."""
+        start_page = 1
+        run_id: int | None = None
+        if resume and (prev := self.find_resumable_run(slug)) is not None:
+            run_id, start_page = prev.id, prev.pages_fetched + 1
+            with get_session() as session:
+                run = session.get(ScrapeRun, run_id)
+                run.status, run.error, run.finished_at = "running", None, None
+            self.progress(f"{slug}: resuming run {run_id} at page {start_page}")
+        if run_id is None:
+            with get_session() as session:
+                run = ScrapeRun(slug=slug, started_at=utcnow())
+                session.add(run)
+                session.flush()
+                run_id = run.id
         try:
             first = self.client.fetch_category_page(slug, 1, **params)
             cid = first.category_id
@@ -233,7 +249,7 @@ class Crawler:
             if first.total_articles_count <= capacity or not first.children:
                 if first.total_articles_count > capacity:
                     log.warning("%s exceeds backend capacity and has no children; results truncated", slug)
-                self._paginate(slug, first, run_id, **params)
+                self._paginate(slug, first, run_id, start_page=start_page, **params)
             else:
                 # Too big for one query: walk the children instead. Each child gets its own run.
                 for child in first.children:

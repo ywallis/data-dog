@@ -41,6 +41,7 @@ def discover(slug: str):
 def scrape(
     slugs: list[str] = typer.Argument(..., help="category slugs, e.g. agrar-forst-bauen-79574"),
     offer_type: str | None = typer.Option(None, help="auction | fixed_price (partial crawl; does not close missing listings)"),
+    resume: bool = typer.Option(False, help="continue the latest failed run of each slug from where it stopped"),
 ):
     """Crawl one or more categories (including their sub-categories) and store all prices."""
     from .scraper import Crawler
@@ -48,7 +49,7 @@ def scrape(
     crawler = Crawler(progress=typer.echo)
     for slug in slugs:
         params = {"offer_type": offer_type} if offer_type else {}
-        crawler.crawl_category(slug, **params)
+        crawler.crawl_category(slug, resume=resume, **params)
 
 
 @app.command()
