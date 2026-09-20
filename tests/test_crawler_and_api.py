@@ -104,3 +104,24 @@ def test_api_queries(tmp_db, category_html):
     assert len(cats) > 10
 
     assert api.get("/listings/does-not-exist").status_code == 404
+
+
+def test_new_since_filters(tmp_db, category_html):
+    from datetime import timedelta
+
+    from data_dog.api import create_app
+
+    client, _ = _crawl(category_html)
+    api = TestClient(create_app())
+    starts = sorted(a.start_date for a in client.page.articles if a.start_date)
+    cutoff = starts[len(starts) // 2]
+    expected = sum(1 for a in client.page.articles if a.start_date and a.start_date >= cutoff)
+    r = api.get("/listings", params={"started_after": cutoff.replace(tzinfo=None).isoformat(), "status": "any"}).json()
+    assert r["total"] == expected
+    assert all(i["start_date"] >= cutoff.replace(tzinfo=None).isoformat() for i in r["items"])
+
+    first_seen = api.get(f"/listings/{client.page.articles[0].id}").json()["first_seen_at"]
+    just_before = (datetime.fromisoformat(first_seen) - timedelta(seconds=1)).isoformat()
+    just_after = (datetime.fromisoformat(first_seen) + timedelta(hours=1)).isoformat()
+    assert api.get("/listings", params={"first_seen_after": just_before, "status": "any"}).json()["total"] == 60
+    assert api.get("/listings", params={"first_seen_after": just_after, "status": "any"}).json()["total"] == 0

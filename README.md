@@ -20,7 +20,7 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /listings` | filter by `category_id` (subtree by default), `type=auction\|buy_now`, `min_price`, `max_price`, `q`, `condition`, `ending_before`, `seen_after`, `status`; sort by price / ending soon / newest / most bids; paginated |
+| `GET /listings` | filter by `category_id` (subtree by default), `type=auction\|buy_now`, `min_price`, `max_price`, `q`, `condition`, `ending_before`, `started_after` (new on ricardo since), `first_seen_after` (new to the database since), `seen_after`, `status`; sort by price / ending soon / newest / most bids; paginated |
 | `GET /listings/{id}` | one listing |
 | `GET /listings/{id}/history` | price observations over time |
 | `GET /categories` | search categories (`q`, `parent_id`, `scraped_only`) |
@@ -30,6 +30,15 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 | `GET /health` | row counts and last run time |
 
 `current_price` is the running bid for auctions and the fixed price otherwise. All prices are CHF.
+
+Every listing carries `start_date` (ricardo's listing start), `first_seen_at` (first stored by a
+crawl) and `last_seen_at`. For "what is new since X" prefer `started_after`: it does not depend on
+crawl timing. `first_seen_after` answers "what did the scraper discover since X" and is one crawl
+interval coarse. Example, new active watch listings since yesterday evening, newest first:
+
+```
+GET /listings?category_id=81990&started_after=2026-09-19T18:00:00&sort=newest
+```
 
 ## How it works
 

@@ -234,7 +234,9 @@ def create_app() -> FastAPI:
         q: str | None = Query(None, description="substring match on title"),
         condition: str | None = None,
         ending_before: datetime | None = None,
-        seen_after: datetime | None = Query(None, description="only listings observed after this time"),
+        started_after: datetime | None = Query(None, description="ricardo listing start time after this (new on ricardo since ...)"),
+        first_seen_after: datetime | None = Query(None, description="first stored by a crawl after this time (new to this database since ...)"),
+        seen_after: datetime | None = Query(None, description="still observed in a crawl after this time"),
         sort: Literal["price_asc", "price_desc", "ending_soon", "newest", "most_bids"] = "ending_soon",
         limit: int = Query(100, le=1000),
         offset: int = Query(0, ge=0),
@@ -260,6 +262,10 @@ def create_app() -> FastAPI:
                 stmt = stmt.where(Listing.condition == condition)
             if ending_before:
                 stmt = stmt.where(Listing.end_date <= ending_before)
+            if started_after:
+                stmt = stmt.where(Listing.start_date >= started_after)
+            if first_seen_after:
+                stmt = stmt.where(Listing.first_seen_at >= first_seen_after)
             if seen_after:
                 stmt = stmt.where(Listing.last_seen_at >= seen_after)
             total = s.scalar(select(func.count()).select_from(stmt.subquery()))
