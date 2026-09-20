@@ -16,10 +16,16 @@ class FakeClient:
     def fetch_category_page(self, slug, page=1, **params):
         self.calls += 1
         self.last_params = params
-        p = self.page.model_copy(update={"page": page})
-        if page == 1:
-            return p
-        return p.model_copy(update={"articles": []})  # page 2 is empty -> pagination stops
+        arts = self.page.articles
+        lo, hi = params.get("range_filters.price.min"), params.get("range_filters.price.max")
+        if lo is not None:
+            arts = [a for a in arts if a.current_price is not None and float(lo) <= a.current_price <= float(hi)]
+        if params.get("offer_type") == "auction":
+            arts = [a for a in arts if a.has_auction]
+        elif params.get("offer_type") == "fixed_price":
+            arts = [a for a in arts if a.has_buy_now]
+        p = self.page.model_copy(update={"page": page, "articles": arts if page == 1 else [], "total_articles_count": len(arts)})
+        return p  # page 2 is always empty -> pagination stops
 
 
 def _crawl(category_html):
@@ -50,6 +56,25 @@ def test_crawl_persists_listings_and_observations(tmp_db, category_html):
         run = s.get(ScrapeRun, run2)
         assert run.items_new == 0 and run.items_changed == 0
         assert s.scalar(select(func.count()).select_from(PriceObservation)) == 60
+
+
+def test_large_category_is_split_into_price_slices(tmp_db, category_html, monkeypatch):
+    from sqlalchemy import func, select
+
+    from data_dog import config
+    from data_dog.db import Listing, ScrapeRun, get_session
+
+    monkeypatch.setattr(config.settings, "max_items_per_query", 12)  # force slicing of the 60-item fixture
+    client = FakeClient(category_html)
+    run_id = Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
+    with get_session() as s:
+        run = s.get(ScrapeRun, run_id)
+        assert run.status == "done"
+        assert s.scalar(select(func.count()).select_from(Listing)) == 60  # nothing fell between slices
+        assert run.items_seen >= 60  # boundary overlaps only add duplicates
+    assert client.calls > 10  # probes + slice pages
+    seen_ranges = [p for p in [client.last_params] if "range_filters.price.min" in p]
+    assert seen_ranges, "slices must use the price range filter"
 
 
 def test_price_change_adds_observation_and_missing_listing_is_closed(tmp_db, category_html):

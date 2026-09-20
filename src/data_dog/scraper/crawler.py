@@ -4,12 +4,15 @@ Algorithm for one category:
 
 1. Fetch page 1. It tells us the total item count, the page size, the backend page limit and
    the category's direct children (with their counts).
-2. If the total fits within ``page_size * backend_page_limit`` (60'000 today), page through the
-   results until a page comes back empty. Category pages include items of all sub-categories,
-   so one pass covers the whole subtree.
-3. If it does not fit, recurse into each child category instead (their counts are known from
-   step 1, so we only fetch what is needed). Items sitting directly in an over-full parent and
-   not in any child would be missed; ricardo forces sellers to pick a leaf, so this is rare.
+2. ricardo's result pages are only stable for shallow queries (see ``max_items_per_query``), so
+   anything bigger is split into price slices with ``range_filters.price.min/max``: probe a
+   range with one request, halve it (geometrically, prices are log-distributed) while it is too
+   big, and page through each slice that fits. A price point that alone exceeds the cap (e.g.
+   thousands of 1-franc auctions) is split once more by offer type. Slices may overlap on
+   boundary prices; the upsert absorbs duplicates, and no listing can fall between slices.
+   Category pages include items of all sub-categories, so one pass covers the whole subtree.
+3. If a category exceeds even the backend limit (60'000 items) it recurses into its child
+   categories instead.
 4. Upsert every article into ``listings``; append a ``price_observations`` row on first sight
    or when the bid / buy-now price or bid count changed.
 5. Close out listings of the subtree that were not seen in this run: ``ended`` if their end date
@@ -172,10 +175,11 @@ class Crawler:
             if cid != root_id and session.get(Category, cid) is None:
                 session.add(Category(id=cid, slug=f"unknown-{cid}", parent_id=root_id))
 
-    def _paginate(self, slug: str, first: SrpPage, run_id: int, start_page: int = 1, **params: str) -> None:
+    def _paginate(self, slug: str, first: SrpPage, run_id: int, start_page: int = 1, label: str = "", **params: str) -> None:
         max_pages = min(first.backend_page_limit, (first.total_articles_count // first.page_size) + 3)
         n = start_page
         page = first if n == 1 else self.client.fetch_category_page(slug, n, **params)
+        slug_label = f"{slug}{label}"
         while True:
             now = utcnow()
             with get_session() as session:
@@ -186,11 +190,47 @@ class Crawler:
                 for a in page.articles:
                     self._upsert_article(session, a, run, now)
             if n % 10 == 0 or not page.articles:
-                self.progress(f"{slug}: page {n}/{max_pages} ({len(page.articles)} items)")
+                self.progress(f"{slug_label}: page {n}/{max_pages} ({len(page.articles)} items)")
             if not page.articles or n >= max_pages:
                 return
             n += 1
             page = self.client.fetch_category_page(slug, n, **params)
+
+    # -- slicing -----------------------------------------------------------------------------
+    @staticmethod
+    def _price_params(lo: float, hi: float) -> dict[str, str]:
+        fmt = lambda x: f"{x:.2f}".rstrip("0").rstrip(".")
+        return {"range_filters.price.min": fmt(lo), "range_filters.price.max": fmt(hi)}
+
+    def _crawl_slices(self, slug: str, run_id: int, lo: float, hi: float, extra: dict[str, str], depth: int = 0) -> None:
+        """Crawl listings of ``slug`` priced in [lo, hi], splitting the range until each query is
+        small enough for stable pagination."""
+        params = {**extra, **self._price_params(lo, hi)}
+        first = self.client.fetch_category_page(slug, 1, **params)
+        total = first.total_articles_count
+        label = f" [{params['range_filters.price.min']}-{params['range_filters.price.max']} CHF" + (f", {extra['offer_type']}" if "offer_type" in extra else "") + "]"
+        if total == 0:
+            return
+        if total <= settings.max_items_per_query or depth > 40:
+            if total > settings.max_items_per_query:
+                log.warning("%s%s: %d items cannot be split further; deep pages may be lossy", slug, label, total)
+            self.progress(f"{slug}{label}: {total} items")
+            self._paginate(slug, first, run_id, label=label, **params)
+            return
+        if hi - lo < 0.01:  # a single price point is still too big: split by offer type instead
+            if "offer_type" in extra:
+                self.progress(f"{slug}{label}: {total} items at one price point, paginating anyway")
+                self._paginate(slug, first, run_id, label=label, **params)
+                return
+            for ot in ("auction", "fixed_price"):
+                self._crawl_slices(slug, run_id, lo, hi, {**extra, "offer_type": ot}, depth + 1)
+            return
+        # geometric midpoint: prices span 0.05 .. 10^8 and are log-distributed
+        mid = round((max(lo, 0.05) * hi) ** 0.5, 2)
+        if mid <= lo or mid >= hi:
+            mid = round((lo + hi) / 2, 2)
+        self._crawl_slices(slug, run_id, lo, mid, extra, depth + 1)
+        self._crawl_slices(slug, run_id, mid, hi, extra, depth + 1)
 
     def _subtree_ids(self, session: Session, root_id: int) -> set[int]:
         ids = {root_id}
@@ -247,11 +287,14 @@ class Crawler:
                 self.upsert_categories(session, first.breadcrumbs + first.children, children_known_for=cid)
                 self.refresh_counts(session, first)
             capacity = first.page_size * first.backend_page_limit
-            self.progress(f"{slug}: {first.total_articles_count} items reported (capacity per query {capacity})")
-            if first.total_articles_count <= capacity or not first.children:
+            self.progress(f"{slug}: {first.total_articles_count} items reported")
+            if first.total_articles_count <= settings.max_items_per_query or start_page > 1:
+                # small enough for stable pagination in one query (resume keeps the original plan)
+                self._paginate(slug, first, run_id, start_page=start_page, **params)
+            elif first.total_articles_count <= capacity or not first.children:
                 if first.total_articles_count > capacity:
                     log.warning("%s exceeds backend capacity and has no children; results truncated", slug)
-                self._paginate(slug, first, run_id, start_page=start_page, **params)
+                self._crawl_slices(slug, run_id, 0.0, settings.price_ceiling, dict(params))
             else:
                 # Too big for one query: walk the children instead. Each child gets its own run.
                 for child in first.children:
@@ -262,7 +305,7 @@ class Crawler:
                     run = session.get(ScrapeRun, run_id)
             with get_session() as session:
                 run = session.get(ScrapeRun, run_id)
-                filtered = any(k != "sort" for k in params)
+                filtered = any(k not in ("sort",) for k in params)
                 if cid is not None and not filtered:  # only a complete, unfiltered crawl can prove absence
                     self._close_missing(session, run, self._subtree_ids(session, cid))
                     cat = session.get(Category, cid)

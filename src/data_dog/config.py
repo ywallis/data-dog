@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     # duplicates, whereas in the default order ~2% of listings slipped between pages and were
     # missed. Other known values: close_to_end, most_bids.
     crawl_sort: str = "newest"
+    # ricardo's pagination is only stable for shallow queries: pages up to ~120 return the same
+    # items on refetch, page 300 lost 4-16 of 60 per fetch. Queries above this many items are
+    # split into price slices (range_filters.price.min/max) until each one fits.
+    max_items_per_query: int = 6000
+    # upper bound used for the open-ended top price slice
+    price_ceiling: float = 100_000_000.0
 
 
 settings = Settings()

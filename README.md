@@ -77,9 +77,15 @@ So there is no need to open item pages, and no undocumented JSON API to depend o
 `src/data_dog/ricardo/parser.py`; if ricardo changes its frontend, that is the file to fix.
 
 **Pagination.** `?page=N` works up to the backend limit of 1000 pages x 60 = 60'000 items per
-query. A category page includes items of all sub-categories. The crawler pages until an empty page
-or the limit; if a category reports more than 60'000 items it recurses into its children instead
-(the children's counts come for free from page 1).
+query, but it is only *stable* for shallow queries: pages up to ~120 return identical items on
+refetch, page 300 of a 43'000-item category lost 4-16 of 60 items per fetch, and a full-depth
+crawl of watches missed ~8% of listings at random. So the crawler never pages deep. A category
+above 6'000 items (`DATADOG_MAX_ITEMS_PER_QUERY`) is split into price slices with
+`range_filters.price.min` / `range_filters.price.max`: one probe request per range, halve the
+range (geometrically) while it is too big, page through each slice that fits. A single price
+point that is still too big (1-franc auctions) is split by `offer_type`. Slices overlap on
+boundary prices, which the upsert absorbs; nothing can fall between them. A category page
+includes items of all sub-categories; above 60'000 items the crawler recurses into children.
 
 **Order.** `sort=newest` (start date descending), `sort=close_to_end` and `sort=most_bids` work as
 URL parameters (promoted listings always come first regardless). Crawls use `newest`: listings that
@@ -91,7 +97,8 @@ it is seen again.
 
 **Filters** known to work as URL parameters: `offer_type=auction|fixed_price`,
 `item_condition=new_original_package|new_see_description|used|defekt|antik`,
-`seller_type=individual|professionnal`.
+`seller_type=individual|professionnal`, `range_filters.price.min=<chf>&range_filters.price.max=<chf>`
+(other spellings of the price filter are ignored or return HTTP 500).
 
 **Storage.** SQLite in WAL mode (`data-dog.db`, override with `DATADOG_DB_PATH`) so the API can
 read while a crawl writes.
