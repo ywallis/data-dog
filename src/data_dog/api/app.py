@@ -51,6 +51,8 @@ class ListingOut(BaseModel):
     first_seen_at: datetime
     last_seen_at: datetime
     status: str
+    # consecutive complete crawls that did not see this listing (0 = seen in the latest one)
+    missed_runs: int
 
 
 class ListingsPage(BaseModel):
@@ -118,6 +120,7 @@ def _listing_out(row: Listing) -> ListingOut:
         bids_count=row.bids_count, has_auction=row.has_auction, has_buy_now=row.has_buy_now,
         condition=row.condition, seller_id=row.seller_id, start_date=row.start_date, end_date=row.end_date,
         first_seen_at=row.first_seen_at, last_seen_at=row.last_seen_at, status=row.status,
+        missed_runs=row.missed_runs or 0,
     )
 
 

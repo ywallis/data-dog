@@ -147,6 +147,7 @@ class Crawler:
         row.end_date = _naive_utc(a.end_date)
         row.last_seen_at = now
         row.status = "active"
+        row.missed_runs = 0
         row.is_promo = a.is_promo
         row.image = a.image
         if changed:
@@ -242,12 +243,18 @@ class Crawler:
         return ids
 
     def _close_missing(self, session: Session, run: ScrapeRun, category_ids: set[int]) -> None:
+        """Called after a complete crawl. Listings of the subtree that the crawl did not see are
+        ``ended`` if their end date has passed; otherwise their miss counter grows and they become
+        ``gone`` once it reaches ``gone_after_misses``."""
         now = utcnow()
         base = (Listing.category_id.in_(category_ids), Listing.status == "active", Listing.last_seen_at < run.started_at)
         ended = session.execute(
             update(Listing).where(*base, Listing.end_date.is_not(None), Listing.end_date <= now).values(status="ended")
         ).rowcount
-        gone = session.execute(update(Listing).where(*base).values(status="gone")).rowcount
+        session.execute(update(Listing).where(*base).values(missed_runs=Listing.missed_runs + 1))
+        gone = session.execute(
+            update(Listing).where(*base, Listing.missed_runs >= settings.gone_after_misses).values(status="gone")
+        ).rowcount
         run.items_closed += (ended or 0) + (gone or 0)
 
     def find_resumable_run(self, slug: str) -> ScrapeRun | None:

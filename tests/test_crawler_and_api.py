@@ -85,19 +85,36 @@ def test_price_change_adds_observation_and_missing_listing_is_closed(tmp_db, cat
     client, _ = _crawl(category_html)
     victim = client.page.articles[0]
     dropped = client.page.articles[1]
+    vanished = client.page.articles[2]  # future end date, simply disappears
     bumped = victim.model_copy(update={"bid_price": (victim.bid_price or 0) + 10, "bids_count": victim.bids_count + 1})
     expired = dropped.model_copy(update={"end_date": datetime.now(UTC) - timedelta(days=1)})
+    future = vanished.model_copy(update={"end_date": datetime.now(UTC) + timedelta(days=30)})
+    rest = client.page.articles[3:]
+    crawl = lambda: Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
     # crawl 2: the dropped listing shows up one last time with an expired end date
-    client.page = client.page.model_copy(update={"articles": [bumped, expired] + client.page.articles[2:]})
-    Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
-    # crawl 3: dropped listing is missing -> must be closed as ended
-    client.page = client.page.model_copy(update={"articles": [bumped] + client.page.articles[2:]})
-    Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
+    client.page = client.page.model_copy(update={"articles": [bumped, expired, future] + rest})
+    crawl()
+    # crawl 3: dropped and vanished are both missing
+    client.page = client.page.model_copy(update={"articles": [bumped] + rest})
+    crawl()
     with get_session() as s:
         obs = s.scalars(select(PriceObservation).where(PriceObservation.listing_id == victim.id)).all()
         assert len(obs) == 2 and obs[-1].bids_count == victim.bids_count + 1
-        assert s.get(Listing, dropped.id).status == "ended"
+        assert s.get(Listing, dropped.id).status == "ended"  # past end date: closed on the first miss
+        v = s.get(Listing, vanished.id)
+        assert v.status == "active" and v.missed_runs == 1  # one miss is not proof
         assert s.get(Listing, victim.id).status == "active"
+    # crawl 4: vanished missing a second time -> gone
+    crawl()
+    with get_session() as s:
+        v = s.get(Listing, vanished.id)
+        assert v.status == "gone" and v.missed_runs == 2
+    # crawl 5: it is back -> active again, counter reset
+    client.page = client.page.model_copy(update={"articles": [bumped, future] + rest})
+    crawl()
+    with get_session() as s:
+        v = s.get(Listing, vanished.id)
+        assert v.status == "active" and v.missed_runs == 0
 
 
 def test_api_queries(tmp_db, category_html):

@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     max_items_per_query: int = 6000
     # upper bound used for the open-ended top price slice
     price_ceiling: float = 100_000_000.0
+    # A listing that is not past its end date is flagged "gone" only after this many consecutive
+    # complete crawls without seeing it. Even shallow pagination misses ~0.8% of a big category
+    # per pass, and one miss says little; two in a row is rare unless the listing really left.
+    gone_after_misses: int = 2
 
 
 settings = Settings()

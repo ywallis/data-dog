@@ -53,10 +53,13 @@ class Listing(Base):
     end_date: Mapped[datetime | None] = mapped_column(DateTime, index=True)
     first_seen_at: Mapped[datetime] = mapped_column(DateTime)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime, index=True)
-    # active: seen in the latest crawl of its category
+    # active: seen in a recent crawl of its category (missed_runs tells how recent)
     # ended: not seen any more and end_date has passed
-    # gone:  not seen any more although end_date is in the future (bought now / withdrawn)
+    # gone:  missed in `gone_after_misses` consecutive crawls although end_date is in the future
+    #        (bought now / withdrawn); flips back to active if it is ever seen again
     status: Mapped[str] = mapped_column(String, default="active", index=True)
+    # consecutive complete crawls of its category that did not see this listing; 0 when seen
+    missed_runs: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     is_promo: Mapped[bool] = mapped_column(Boolean, default=False)
     image: Mapped[str | None] = mapped_column(Text)
 

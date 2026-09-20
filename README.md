@@ -92,8 +92,8 @@ URL parameters (promoted listings always come first regardless). Crawls use `new
 arrive during a crawl push the rest to later pages, which only produces duplicates that the upsert
 absorbs. In the default order about 2% of listings shifted between pages during a 14-minute crawl
 and were missed, which then showed up as false `gone` flags. With `newest` only listings that end
-during the crawl can be missed. A listing that is missed once flips back to `active` as soon as
-it is seen again.
+during the crawl can be missed. Even so about 0.8% of a big category is missed per pass, so a
+listing is flagged `gone` only after two consecutive misses.
 
 **Filters** known to work as URL parameters: `offer_type=auction|fixed_price`,
 `item_condition=new_original_package|new_see_description|used|defekt|antik`,
@@ -103,9 +103,11 @@ it is seen again.
 **Storage.** SQLite in WAL mode (`data-dog.db`, override with `DATADOG_DB_PATH`) so the API can
 read while a crawl writes.
 
-* `listings`: one row per ricardo id with the latest values, `current_price`, and a `status`
-  (`active` seen in the last crawl of its category; `ended` missing and past its end date;
-  `gone` missing but not yet due, i.e. bought now or withdrawn).
+* `listings`: one row per ricardo id with the latest values, `current_price`, a `status` and a
+  `missed_runs` counter. `ended`: missing from a crawl and past its end date. `gone`: not yet due
+  but missed by `DATADOG_GONE_AFTER_MISSES` (2) consecutive complete crawls, i.e. bought now or
+  withdrawn. `active` with `missed_runs=1` means "not seen in the latest crawl, probably a
+  pagination miss". A listing seen again always returns to `active`.
 * `price_observations`: append-only; a row on first sight and whenever bid, buy-now price or
   bid count changes. Re-crawls of unchanged listings add nothing.
 * `categories`: tree + ricardo's counts, filled from the sitemaps and lazily from breadcrumbs.

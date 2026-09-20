@@ -32,7 +32,28 @@ def get_engine(db_path: Path | str | None = None):
 
 
 def init_db(db_path: Path | str | None = None) -> None:
-    Base.metadata.create_all(get_engine(db_path))
+    engine = get_engine(db_path)
+    Base.metadata.create_all(engine)
+    _migrate(engine)
+
+
+def _migrate(engine) -> None:
+    """Add columns that appeared after a database was created (create_all never alters tables)."""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    for table in Base.metadata.sorted_tables:
+        if not insp.has_table(table.name):
+            continue
+        existing = {c["name"] for c in insp.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in existing:
+                continue
+            ddl = f"ALTER TABLE {table.name} ADD COLUMN {col.name} {col.type.compile(engine.dialect)}"
+            if col.server_default is not None:
+                ddl += f" DEFAULT {col.server_default.arg}"
+            with engine.begin() as conn:
+                conn.execute(text(ddl))
 
 
 @contextmanager
