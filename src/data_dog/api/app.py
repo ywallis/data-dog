@@ -57,6 +57,9 @@ class ListingsPage(BaseModel):
     total: int
     limit: int
     offset: int
+    # which column min_price / max_price / price sorting applied to:
+    # bid_price for type=auction, buy_now_price for type=buy_now, current_price otherwise
+    price_basis: Literal["bid_price", "buy_now_price", "current_price"]
     items: list[ListingOut]
 
 
@@ -76,12 +79,17 @@ class PriceStats(BaseModel):
 
 
 class CategoryStats(BaseModel):
+    """``auction`` covers every listing with an auction (bid prices), ``buy_now`` every listing
+    with a buy-now option (buy-now prices); a hybrid listing is counted in both. ``all`` counts
+    each listing once at its ``current_price`` (bid if auction, else fixed price)."""
+
     category_id: int
     include_subcategories: bool
     status: str
     all: PriceStats
     auction: PriceStats
     buy_now: PriceStats
+    hybrid_count: int
 
 
 class RunOut(BaseModel):
@@ -210,17 +218,19 @@ def create_app() -> FastAPI:
     ):
         with get_session() as s:
             ids = _subtree_ids(s, category_id) if include_subcategories else {category_id}
-            stmt = select(Listing.has_auction, Listing.current_price).where(
-                Listing.category_id.in_(ids), Listing.current_price.is_not(None)
+            stmt = select(Listing.has_auction, Listing.has_buy_now, Listing.bid_price, Listing.buy_now_price, Listing.current_price).where(
+                Listing.category_id.in_(ids)
             )
             if status != "any":
                 stmt = stmt.where(Listing.status == status)
             rows = s.execute(stmt).all()
-        auction = [p for is_auction, p in rows if is_auction]
-        buy_now = [p for is_auction, p in rows if not is_auction]
+        auction = [bid for is_auction, _, bid, _, _ in rows if is_auction and bid is not None]
+        buy_now = [bn for _, has_bn, _, bn, _ in rows if has_bn and bn is not None]
+        current = [cur for *_, cur in rows if cur is not None]
+        hybrids = sum(1 for is_auction, has_bn, *_ in rows if is_auction and has_bn)
         return CategoryStats(
             category_id=category_id, include_subcategories=include_subcategories, status=status,
-            all=_stats(auction + buy_now), auction=_stats(auction), buy_now=_stats(buy_now),
+            all=_stats(current), auction=_stats(auction), buy_now=_stats(buy_now), hybrid_count=hybrids,
         )
 
     @app.get("/listings", response_model=ListingsPage)
@@ -228,9 +238,14 @@ def create_app() -> FastAPI:
         category_id: int | None = None,
         include_subcategories: bool = True,
         status: Literal["active", "ended", "gone", "any"] = "active",
-        type: Literal["auction", "buy_now", "any"] = Query("any", description="auction = has bids/auction; buy_now = fixed price available"),
-        min_price: float | None = None,
-        max_price: float | None = None,
+        type: Literal["auction", "buy_now", "any"] = Query(
+            "any",
+            description="auction = listings with an auction, priced by bid_price; buy_now = listings that can be "
+            "bought outright, priced by buy_now_price; any = every listing, priced by current_price "
+            "(bid if auction, else fixed price). Hybrids (auction with buy-now option) match both.",
+        ),
+        min_price: float | None = Query(None, description="applies to the price basis chosen by `type`"),
+        max_price: float | None = Query(None, description="applies to the price basis chosen by `type`"),
         q: str | None = Query(None, description="substring match on title"),
         condition: str | None = None,
         ending_before: datetime | None = None,
@@ -250,12 +265,16 @@ def create_app() -> FastAPI:
                 stmt = stmt.where(Listing.status == status)
             if type == "auction":
                 stmt = stmt.where(Listing.has_auction.is_(True))
+                price_col, price_basis = Listing.bid_price, "bid_price"
             elif type == "buy_now":
                 stmt = stmt.where(Listing.has_buy_now.is_(True))
+                price_col, price_basis = Listing.buy_now_price, "buy_now_price"
+            else:
+                price_col, price_basis = Listing.current_price, "current_price"
             if min_price is not None:
-                stmt = stmt.where(Listing.current_price >= min_price)
+                stmt = stmt.where(price_col >= min_price)
             if max_price is not None:
-                stmt = stmt.where(Listing.current_price <= max_price)
+                stmt = stmt.where(price_col <= max_price)
             if q:
                 stmt = stmt.where(Listing.title.ilike(f"%{q}%"))
             if condition:
@@ -270,14 +289,14 @@ def create_app() -> FastAPI:
                 stmt = stmt.where(Listing.last_seen_at >= seen_after)
             total = s.scalar(select(func.count()).select_from(stmt.subquery()))
             order = {
-                "price_asc": Listing.current_price.asc().nulls_last(),
-                "price_desc": Listing.current_price.desc().nulls_last(),
+                "price_asc": price_col.asc().nulls_last(),
+                "price_desc": price_col.desc().nulls_last(),
                 "ending_soon": Listing.end_date.asc().nulls_last(),
                 "newest": Listing.start_date.desc().nulls_last(),
                 "most_bids": Listing.bids_count.desc(),
             }[sort]
             rows = s.scalars(stmt.order_by(order, Listing.id).limit(limit).offset(offset)).all()
-            return ListingsPage(total=total or 0, limit=limit, offset=offset, items=[_listing_out(r) for r in rows])
+            return ListingsPage(total=total or 0, limit=limit, offset=offset, price_basis=price_basis, items=[_listing_out(r) for r in rows])
 
     @app.get("/listings/{listing_id}", response_model=ListingOut)
     def get_listing(listing_id: str):

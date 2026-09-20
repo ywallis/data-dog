@@ -31,6 +31,12 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 
 `current_price` is the running bid for auctions and the fixed price otherwise. All prices are CHF.
 
+A quarter of listings are hybrids: an auction with a buy-now option. The `type` parameter picks
+the price basis for `min_price`, `max_price` and price sorting, and the response says which one
+was used in `price_basis`: `type=buy_now` uses `buy_now_price`, `type=auction` uses `bid_price`,
+`type=any` uses `current_price`. Hybrids match both `auction` and `buy_now`. The stats endpoint
+follows the same rule and reports `hybrid_count`.
+
 Every listing carries `start_date` (ricardo's listing start), `first_seen_at` (first stored by a
 crawl) and `last_seen_at`. For "what is new since X" prefer `started_after`: it does not depend on
 crawl timing. `first_seen_after` answers "what did the scraper discover since X" and is one crawl

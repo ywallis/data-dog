@@ -101,6 +101,40 @@ def test_api_queries(tmp_db, category_html):
 
     auctions = api.get("/listings", params={"type": "auction"}).json()
     assert all(i["has_auction"] for i in auctions["items"])
+    assert auctions["price_basis"] == "bid_price" and r["price_basis"] == "current_price"
+
+
+def test_buy_now_queries_use_buy_now_price(tmp_db, category_html):
+    from data_dog.api import create_app
+
+    client, _ = _crawl(category_html)
+    api = TestClient(create_app())
+    arts = client.page.articles
+    hybrids = [a for a in arts if a.has_auction and a.has_buy_now]
+    assert hybrids, "fixture should contain auction+buy-now listings"
+    cap = max(a.buy_now_price for a in hybrids)  # a limit that every hybrid's buy-now price satisfies
+
+    # every result must satisfy the limit on its *buy-now* price, and nothing that satisfies it may be missing
+    r = api.get("/listings", params={"type": "buy_now", "max_price": cap, "sort": "price_asc", "limit": 1000}).json()
+    assert r["price_basis"] == "buy_now_price"
+    assert all(i["buy_now_price"] <= cap for i in r["items"])
+    assert r["total"] == sum(1 for a in arts if a.has_buy_now and a.buy_now_price <= cap)
+    bns = [i["buy_now_price"] for i in r["items"]]
+    assert bns == sorted(bns)
+
+    # auction queries are priced by bid
+    r = api.get("/listings", params={"type": "auction", "sort": "price_desc", "limit": 1000}).json()
+    bids = [i["bid_price"] for i in r["items"]]
+    assert bids == sorted(bids, reverse=True)
+
+    # stats: hybrids counted in both buckets at their respective prices, once in 'all'
+    known = {79574} | {c.category_id for c in client.page.children}
+    in_tree = [a for a in arts if not a.is_promo or a.category_id in known]
+    st = api.get("/categories/79574/stats").json()
+    assert st["hybrid_count"] == sum(1 for a in in_tree if a.has_auction and a.has_buy_now)
+    assert st["auction"]["count"] + st["buy_now"]["count"] == st["all"]["count"] + st["hybrid_count"]
+    assert st["buy_now"]["min"] == min(a.buy_now_price for a in in_tree if a.has_buy_now)
+    assert st["auction"]["max"] == max(a.bid_price for a in in_tree if a.has_auction)
 
     cats = api.get("/categories", params={"parent_id": 79574}).json()
     assert len(cats) > 10
