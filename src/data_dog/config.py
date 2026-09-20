@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     # ricardo's search backend serves at most this many pages (60 items each) per query.
     backend_page_limit: int = 1000
     page_size: int = 60
+    # Result order used for crawls. "newest" (start date descending) is stable while a crawl
+    # runs: listings arriving meanwhile push others to later pages, which only causes harmless
+    # duplicates, whereas in the default order ~2% of listings slipped between pages and were
+    # missed. Other known values: close_to_end, most_bids.
+    crawl_sort: str = "newest"
 
 
 settings = Settings()

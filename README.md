@@ -73,8 +73,15 @@ So there is no need to open item pages, and no undocumented JSON API to depend o
 **Pagination.** `?page=N` works up to the backend limit of 1000 pages x 60 = 60'000 items per
 query. A category page includes items of all sub-categories. The crawler pages until an empty page
 or the limit; if a category reports more than 60'000 items it recurses into its children instead
-(the children's counts come for free from page 1). Sort parameters are not exposed in the payload
-and guessed values had no effect, so crawls are always complete passes.
+(the children's counts come for free from page 1).
+
+**Order.** `sort=newest` (start date descending), `sort=close_to_end` and `sort=most_bids` work as
+URL parameters (promoted listings always come first regardless). Crawls use `newest`: listings that
+arrive during a crawl push the rest to later pages, which only produces duplicates that the upsert
+absorbs. In the default order about 2% of listings shifted between pages during a 14-minute crawl
+and were missed, which then showed up as false `gone` flags. With `newest` only listings that end
+during the crawl can be missed. A listing that is missed once flips back to `active` as soon as
+it is seen again.
 
 **Filters** known to work as URL parameters: `offer_type=auction|fixed_price`,
 `item_condition=new_original_package|new_see_description|used|defekt|antik`,

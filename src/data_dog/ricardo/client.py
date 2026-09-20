@@ -114,8 +114,8 @@ class RicardoClient:
         return f"{url}?{urlencode(q)}" if q else url
 
     def fetch_category_page(self, slug: str, page: int = 1, **params: str) -> SrpPage:
-        """Fetch one page of a category listing. Known params: offer_type=auction|fixed_price,
-        item_condition=..., seller_type=individual|professionnal."""
+        """Fetch one page of a category listing. Known params: sort=newest|close_to_end|most_bids,
+        offer_type=auction|fixed_price, item_condition=..., seller_type=individual|professionnal."""
         url = self.category_url(slug, page, **params)
         html = self.get(url)
         try:

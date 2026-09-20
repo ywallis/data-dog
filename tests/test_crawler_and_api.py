@@ -15,6 +15,7 @@ class FakeClient:
 
     def fetch_category_page(self, slug, page=1, **params):
         self.calls += 1
+        self.last_params = params
         p = self.page.model_copy(update={"page": page})
         if page == 1:
             return p
@@ -35,6 +36,7 @@ def test_crawl_persists_listings_and_observations(tmp_db, category_html):
 
     client, run_id = _crawl(category_html)
     assert client.calls == 2
+    assert client.last_params == {"sort": "newest"}  # stable order; sort alone still counts as a full crawl
     with get_session() as s:
         run = s.get(ScrapeRun, run_id)
         assert run.status == "done" and run.items_new == 60 and run.pages_fetched == 2

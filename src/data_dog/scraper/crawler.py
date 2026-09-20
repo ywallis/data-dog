@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from ..config import settings
 from ..db import Category, Listing, PriceObservation, ScrapeRun, get_session
 from ..ricardo import Article, CategoryNode, RicardoClient, SrpPage
 
@@ -235,6 +236,7 @@ class Crawler:
                 session.add(run)
                 session.flush()
                 run_id = run.id
+        params.setdefault("sort", settings.crawl_sort)
         try:
             first = self.client.fetch_category_page(slug, 1, **params)
             cid = first.category_id
@@ -260,7 +262,8 @@ class Crawler:
                     run = session.get(ScrapeRun, run_id)
             with get_session() as session:
                 run = session.get(ScrapeRun, run_id)
-                if cid is not None and not params:  # only a complete, unfiltered crawl can prove absence
+                filtered = any(k != "sort" for k in params)
+                if cid is not None and not filtered:  # only a complete, unfiltered crawl can prove absence
                     self._close_missing(session, run, self._subtree_ids(session, cid))
                     cat = session.get(Category, cid)
                     if cat:
