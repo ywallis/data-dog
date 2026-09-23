@@ -59,7 +59,8 @@ class RicardoClient:
     # -- low level -------------------------------------------------------------------------
     def _throttle(self) -> None:
         with self._lock:
-            wait = self._last_request + self.min_interval - time.monotonic()
+            interval = self.min_interval * random.uniform(1.0, 1.5)
+            wait = self._last_request + interval - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
             self._last_request = time.monotonic()

@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     # TLS fingerprint to impersonate; plain curl/requests get a Cloudflare challenge.
     impersonate: str = "chrome"
     # Minimum seconds between two requests to ricardo.ch (measured: ~1 req/s is tolerated).
-    min_request_interval: float = 1.0
+    min_request_interval: float = 1.5
     request_timeout: float = 30.0
     max_retries: int = 6
     # ricardo rate-limits per session (cookies), not per IP: after ~150 requests at 1 req/s a
