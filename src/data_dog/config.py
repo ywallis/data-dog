@@ -8,6 +8,9 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="DATADOG_", env_file=".env", extra="ignore")
 
+    # SQLAlchemy URL, e.g. postgresql+psycopg://user:password@host:5432/db. When unset, the
+    # SQLite file at db_path is used.
+    database_url: str | None = None
     db_path: Path = Path("data-dog.db")
     base_url: str = "https://www.ricardo.ch"
     locale: str = "de"

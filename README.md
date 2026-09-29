@@ -1,6 +1,6 @@
 # data-dog
 
-Scrapes current prices from ricardo.ch categories, keeps them in SQLite, and exposes a small
+Scrapes current prices from ricardo.ch categories, keeps them in Postgres (or SQLite), and exposes a small
 HTTP API that other agents can query.
 
 ## Quick start
@@ -157,8 +157,11 @@ listing is flagged `gone` only after two consecutive misses.
 `seller_type=individual|professionnal`, `range_filters.price.min=<chf>&range_filters.price.max=<chf>`
 (other spellings of the price filter are ignored or return HTTP 500).
 
-**Storage.** SQLite in WAL mode (`data-dog.db`, override with `DATADOG_DB_PATH`) so the API can
-read while a crawl writes.
+**Storage.** Postgres when `DATADOG_DATABASE_URL` is set (in `.env`, for example
+`postgresql+psycopg://data_dog:PASSWORD@192.168.10.23:5432/data_dog`). Otherwise SQLite in WAL
+mode (`data-dog.db`, override with `DATADOG_DB_PATH`) so the API can read while a crawl writes.
+The tests always use a temporary SQLite file. `data-dog copy-sqlite [FILE]` copies a SQLite file
+into an empty Postgres database once.
 
 * `listings`: one row per ricardo id with the latest values, `current_price`, a `status` and a
   `missed_runs` counter. `ended`: missing from a crawl and past its end date. `gone`: not yet due

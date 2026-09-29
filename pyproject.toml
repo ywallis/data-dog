@@ -1,7 +1,7 @@
 [project]
 name = "data-dog"
 version = "0.1.0"
-description = "Price scraper for ricardo.ch categories with a SQLite store and a query API for agents"
+description = "Price scraper for ricardo.ch categories with a Postgres or SQLite store and a query API for agents"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
     "pydantic-settings>=2.3",
     "typer>=0.12",
     "zendriver>=0.17",
+    "psycopg[binary]>=3.2",
 ]
 
 [project.scripts]

@@ -112,7 +112,7 @@ class ScrapeRun(Base):
     # full: every listing of the subtree was fetched (may close missing ones)
     # refresh: only new and soon-ending listings were fetched (never flags gone)
     # closing: only listings above the category's outcome price floor ending within minutes (never flags gone)
-    kind: Mapped[str] = mapped_column(String, default="full", server_default="'full'")
+    kind: Mapped[str] = mapped_column(String, default="full", server_default="full")
     pages_fetched: Mapped[int] = mapped_column(Integer, default=0)
     items_seen: Mapped[int] = mapped_column(Integer, default=0)
     items_new: Mapped[int] = mapped_column(Integer, default=0)

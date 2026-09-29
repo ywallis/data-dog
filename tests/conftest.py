@@ -19,6 +19,7 @@ def tmp_db(tmp_path, monkeypatch):
 
     path = tmp_path / "test.db"
     monkeypatch.setattr(config.settings, "db_path", path)
+    monkeypatch.setattr(config.settings, "database_url", None)  # never touch a real server
     dbs.reset_engine()
     dbs.init_db(path)
     yield path

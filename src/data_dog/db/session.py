@@ -13,19 +13,30 @@ _engine = None
 _SessionLocal: sessionmaker | None = None
 
 
+def database_url(db_path: Path | str | None = None) -> str:
+    """An explicit db_path (tests) wins over DATADOG_DATABASE_URL, which wins over settings.db_path."""
+    if db_path is None and settings.database_url:
+        return settings.database_url
+    return f"sqlite:///{Path(db_path or settings.db_path)}"
+
+
 def get_engine(db_path: Path | str | None = None):
     global _engine, _SessionLocal
     if _engine is None:
-        path = Path(db_path or settings.db_path)
-        _engine = create_engine(f"sqlite:///{path}", future=True)
+        url = database_url(db_path)
+        if url.startswith("sqlite"):
+            _engine = create_engine(url, future=True)
 
-        @event.listens_for(_engine, "connect")
-        def _pragmas(dbapi_conn, _):
-            cur = dbapi_conn.cursor()
-            cur.execute("PRAGMA journal_mode=WAL")  # readers (API) don't block the writer (scraper)
-            cur.execute("PRAGMA foreign_keys=ON")
-            cur.execute("PRAGMA busy_timeout=5000")
-            cur.close()
+            @event.listens_for(_engine, "connect")
+            def _pragmas(dbapi_conn, _):
+                cur = dbapi_conn.cursor()
+                cur.execute("PRAGMA journal_mode=WAL")  # readers (API) don't block the writer (scraper)
+                cur.execute("PRAGMA foreign_keys=ON")
+                cur.execute("PRAGMA busy_timeout=5000")
+                cur.close()
+        else:
+            # pre_ping replaces connections the server dropped while a long watch loop slept
+            _engine = create_engine(url, future=True, pool_pre_ping=True)
 
         _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False, future=True)
     return _engine
@@ -50,8 +61,9 @@ def _migrate(engine) -> None:
             if col.name in existing:
                 continue
             ddl = f"ALTER TABLE {table.name} ADD COLUMN {col.name} {col.type.compile(engine.dialect)}"
-            if col.server_default is not None:
-                ddl += f" DEFAULT {col.server_default.arg}"
+            default = engine.dialect.ddl_compiler(engine.dialect, None).get_column_default_string(col)
+            if default is not None:
+                ddl += f" DEFAULT {default}"
             with engine.begin() as conn:
                 conn.execute(text(ddl))
 
