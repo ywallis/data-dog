@@ -52,12 +52,13 @@ GET /listings?category_id=81990&started_after=2026-09-19T18:00:00&sort=newest
 ## How it works
 
 **Access.** ricardo.ch fronts everything with a Cloudflare managed challenge: plain `curl`,
-`requests` and headless Chromium all get a captcha page. `curl_cffi` impersonating Chrome's TLS
-fingerprint passes it with no JavaScript, so the scraper is plain HTTP at ~1 request/second.
+`requests` and naive headless Chromium all get a captcha page. `curl_cffi` impersonating Chrome's
+TLS fingerprint passes it with no JavaScript, so the scraper is plain HTTP at ~1 request/second.
 Article pages (`/de/a/<id>/`) add an interactive Turnstile checkbox on top, which TLS
 impersonation alone does not pass. `RicardoClient.fetch_article_page` solves it in the system
-Chrome (headless, but with the headed user agent, since headless Chrome gives itself away in
-the UA) and returns the article HTML the browser renders after the click. Whether the resulting
+Chrome driven by zendriver (headless, with the user agent normalised to the headed form and
+`Accept-Language` pinned to de-CH) and returns the article HTML the browser renders after the
+click. Whether the resulting
 `cf_clearance` cookie also unlocks *further* article pages for plain curl_cffi depends on the
 IP's standing with Cloudflare: on 2026-09-28 from a calm IP one solve unlocked three article
 replays with HTTP 200, while on 2026-09-29 after a day of probing every navigation was

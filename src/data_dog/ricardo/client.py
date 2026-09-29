@@ -1,10 +1,11 @@
 """HTTP client for ricardo.ch.
 
 ricardo.ch sits behind a Cloudflare managed challenge that blocks plain ``curl``/``requests`` and
-headless Chromium. Impersonating a real browser's TLS fingerprint with ``curl_cffi`` passes it
-without any JavaScript execution, which keeps the scraper cheap. Be polite: one request per
+naive headless Chromium. Impersonating a real browser's TLS fingerprint with ``curl_cffi`` passes
+it without any JavaScript execution, which keeps the scraper cheap. Be polite: one request per
 second is fine, the limits beyond that are unknown. Article pages add an interactive Turnstile
-challenge on top; ``clearance.py`` solves it for a ``cf_clearance`` cookie.
+challenge on top; ``clearance.py`` solves it in the system Chrome driven by zendriver, for a
+``cf_clearance`` cookie and the rendered page.
 """
 
 from __future__ import annotations

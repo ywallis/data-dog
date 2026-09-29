@@ -8,27 +8,27 @@ captures. Replaying the cookie from curl_cffi worked for a short window on 2026-
 2026-09-29 ricardo re-challenged every further navigation even for the solving browser with a
 fresh clearance, so the rendered page is the reliable payload and the cookie is a bonus.
 
-Headless Chrome gives itself away through its user agent (``HeadlessChrome/...``), so the
-browser context overrides it with the headed variant of the same Chrome version. That alone
-makes the checkbox render and accept the click.
+The solve runs in the system Chrome driven by zendriver over CDP (no webdriver binary). Before
+navigating, the tab pins ``Accept-Language`` to de-CH and normalises the user agent to the
+headed form of the same Chrome build: headless Chrome used to give itself away as
+``HeadlessChrome/...`` and Cloudflare refused the checkbox, so the UA string is cleaned of any
+``Headless`` marker as a safety net. That alone makes the checkbox render and accept the click.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
 
-_UA_TEMPLATE = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/{major}.0.0.0 Safari/537.36"
-)
+_ACCEPT_LANGUAGE = "de-CH,de;q=0.9,en;q=0.5"
 
 
 class ClearanceError(RuntimeError):
-    """The challenge could not be solved (no Chrome, no playwright, or no clearance in time)."""
+    """The challenge could not be solved (no Chrome, no zendriver, or no clearance in time)."""
 
 
 @dataclass(frozen=True)
@@ -48,132 +48,186 @@ def solve_clearance(url: str, *, timeout_s: float = 60.0) -> Clearance:
     return the resulting clearance. Raises ``ClearanceError`` when no ``cf_clearance`` cookie
     shows up within ``timeout_s`` seconds."""
     try:
-        from playwright.sync_api import Error as PlaywrightError
-        from playwright.sync_api import sync_playwright
+        import zendriver as uc
     except ImportError as e:  # heavy dependency, imported only when a solve is really needed
-        raise ClearanceError("playwright is not installed") from e
+        raise ClearanceError("zendriver is not installed") from e
     log.info("solving the cloudflare challenge on %s in a real chrome", url)
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(channel="chrome", headless=True)
-            try:
-                user_agent = _UA_TEMPLATE.format(major=browser.version.split(".")[0])
-                context = browser.new_context(user_agent=user_agent, locale="de-CH")
-                page = context.new_page()
-                page.goto(url, wait_until="domcontentloaded")
-                _click_checkbox(page)
-                cookie = _await_clearance(context, page, timeout_s)
-                page_html = _await_page(page)
-            finally:
-                browser.close()
-    except PlaywrightError as e:
+        return asyncio.run(_solve(uc, url, timeout_s))
+    except ClearanceError:
+        raise
+    except Exception as e:
         raise ClearanceError(f"could not solve the challenge on {url}: {e}") from e
+
+
+async def _solve(uc, url: str, timeout_s: float) -> Clearance:
+    browser = await uc.start(headless=True)
+    try:
+        tab = browser.main_tab or await browser.get("about:blank", new_tab=True)
+        user_agent = await _headed_user_agent(tab)
+        await tab.set_user_agent(user_agent=user_agent, accept_language=_ACCEPT_LANGUAGE)
+        tab = await browser.get(url)
+        await _click_checkbox(tab)
+        cookie = await _await_clearance(browser, tab, timeout_s)
+        page_html = await _await_page(tab)
+    finally:
+        await browser.stop()
     log.info("got cf_clearance (user agent %s)", user_agent)
     return Clearance(cookie=cookie, user_agent=user_agent, page_html=page_html)
+
+
+async def _headed_user_agent(tab) -> str:
+    """Read the live user agent and drop the ``Headless`` marker from it. The result names the
+    same Chrome build a headed session would, and it is the exact string Cloudflare binds the
+    clearance to, so the caller must replay the cookie with it verbatim."""
+    user_agent = await tab.evaluate("navigator.userAgent")
+    if not isinstance(user_agent, str) or not user_agent:
+        raise ClearanceError("could not read the user agent from the browser")
+    return user_agent.replace("Headless", "")
 
 
 _CHALLENGE_MARKER = "check the box below"
 
 
-def _click_checkbox(page) -> None:
-    """Click the "Verify you are human" checkbox when the challenge page is showing. The widget
-    frame registers with playwright only sometimes (the page renders it anyway), so the
+async def _click_checkbox(tab) -> None:
+    """Click the "Verify you are human" checkbox when the challenge page is showing. The
     reliable anchor is the "check the box below" line, which is English in every locale: click
-    the checkbox through the frame when it is reachable, otherwise at the fixed offset below
-    that line where the widget renders it."""
-    from playwright.sync_api import Error as PlaywrightError
-
-    marker = page.get_by_text(_CHALLENGE_MARKER, exact=False).first
-    try:
-        marker.wait_for(state="visible", timeout=15000)
-    except PlaywrightError:
+    the checkbox at the measured widget box when that is available, otherwise at the fixed
+    offset below that line where the widget renders it. A click that lands while the widget is
+    still initialising is dropped, so callers must re-click until one takes."""
+    marker = await _find_marker(tab)
+    if marker is None:
         return  # no challenge page: nothing to click
-    frame = _challenge_frame(page, timeout_s=10)
-    if frame is not None:
-        box = _widget_box(frame.locator("body"), timeout_s=10)
-        if box is not None:
-            _click_at(page, box["x"] + 28, box["y"] + box["height"] / 2)
-            return
-    box = marker.bounding_box()
+    box = await _widget_box(tab, timeout_s=5)
+    if box is not None:
+        await _click_at(tab, box.x + 28, box.y + box.height / 2)
+        return
+    box = await _position(marker)
     if box is None:
         raise ClearanceError("turnstile widget not found on the challenge page")
-    _click_at(page, box["x"] + 21, box["y"] + 77)
+    await _click_at(tab, box.x + 21, box.y + 77)
 
 
-def _click_at(page, x: float, y: float) -> None:
-    page.mouse.move(x, y, steps=15)
-    page.mouse.down()
-    time.sleep(0.08)
-    page.mouse.up()
+async def _find_marker(tab):
+    """Return the element holding the challenge copy, or None when no challenge page is up.
+    The copy is served in the challenge HTML itself, so a short wait is enough; zendriver
+    raises TimeoutError when the text never appears, which is the normal case on a page that
+    was not challenged at all."""
+    try:
+        return await tab.find(_CHALLENGE_MARKER, timeout=5)
+    except Exception as e:  # TimeoutError, or a connection blip mid-reload
+        log.debug("challenge marker not found: %s", e)
+        return None
 
 
-def _challenge_frame(page, timeout_s: float = 10.0):
+async def _click_at(tab, x: float, y: float) -> None:
+    await tab.mouse_move(x, y, steps=15)
+    await tab.mouse_down(x, y)
+    await asyncio.sleep(0.08)
+    await tab.mouse_up(x, y)
+
+
+@dataclass(frozen=True)
+class _Box:
+    """A rendered box in main-frame viewport pixels."""
+
+    x: float
+    y: float
+    width: float
+    height: float
+
+
+async def _widget_box(tab, timeout_s: float = 5.0):
+    """Widget box in main-frame viewport pixels, or None while the widget has not rendered.
+    The widget is an out-of-process frame: the main document holds no <iframe> element for it
+    (only the challenge platform's 1x1 beacon), and a body queried inside the frame reports
+    frame-local pixels. The box is therefore read from the frame owner node, whose quads are
+    main-frame pixels. It starts as a 1x1 placeholder, so poll until it reaches its size."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        for frame in page.frames:
-            if "challenges.cloudflare.com" in frame.url:
-                return frame
-        time.sleep(0.25)
-    return None
-
-
-def _widget_box(body, timeout_s: float = 10.0):
-    """Wait for the widget body to reach its rendered size; it starts as a 1x1 placeholder."""
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        box = body.bounding_box()
-        if box is not None and box["width"] >= 200:
+        box = await _measure_widget(tab)
+        if box is not None and box.width >= 200:
             return box
-        time.sleep(0.25)
+        await asyncio.sleep(0.25)
     return None
 
 
-def _await_clearance(context, page, timeout_s: float) -> str:
-    # playwright is already imported by the caller; this import is effectively free
-    from playwright.sync_api import Error as PlaywrightError
+async def _measure_widget(tab):
+    from zendriver import cdp
 
+    try:
+        frames = await tab.get_frames()
+        frame = next(
+            (f for f in frames if f.target and "challenges.cloudflare.com" in f.target.url),
+            None,
+        )
+        if frame is None:
+            return None
+        tree = await frame.send(cdp.page.get_frame_tree())
+        backend_node_id, _ = await tab.send(cdp.dom.get_frame_owner(frame_id=tree.frame.id_))
+        node = await tab.send(cdp.dom.resolve_node(backend_node_id=backend_node_id))
+        quads = await tab.send(cdp.dom.get_content_quads(object_id=node.object_id))
+    except Exception as e:  # frame detaches while the challenge reloads
+        log.debug("could not measure the turnstile widget: %s", e)
+        return None
+    if not quads:
+        return None
+    xs, ys = quads[0][0::2], quads[0][1::2]
+    return _Box(x=min(xs), y=min(ys), width=max(xs) - min(xs), height=max(ys) - min(ys))
+
+
+async def _position(element):
+    """Element box in viewport pixels, or None while the element has no rendered box yet or
+    just detached during the challenge reload."""
+    try:
+        return await element.get_position()
+    except Exception as e:
+        log.debug("could not measure element: %s", e)
+        return None
+
+
+async def _await_clearance(browser, tab, timeout_s: float) -> str:
+    """Poll for the ``cf_clearance`` cookie, re-clicking the widget every 10 seconds: a click
+    that lands while the widget is still initialising is dropped, and the widget can take tens
+    of seconds to become clickable."""
     deadline = time.monotonic() + timeout_s
-    reclicked = False
+    next_click = time.monotonic() + 10
     while time.monotonic() < deadline:
-        for cookie in context.cookies():
-            if cookie["name"] == "cf_clearance":
-                return cookie["value"]
-        # one retry: a click that lands while the widget is still initialising is dropped
-        if not reclicked and time.monotonic() > deadline - timeout_s + 20:
-            reclicked = True
+        for cookie in await browser.cookies.get_all():
+            if cookie.name == "cf_clearance":
+                return cookie.value
+        if time.monotonic() >= next_click:
+            next_click = time.monotonic() + 10
             try:
-                _click_checkbox(page)
-            except PlaywrightError as e:  # the frame detaches while the solved page navigates
+                await _click_checkbox(tab)
+            except Exception as e:  # the frame detaches while the solved page navigates
                 log.debug("turnstile re-click failed: %s", e)
-        time.sleep(0.5)
+        await asyncio.sleep(0.5)
     raise ClearanceError(f"no cf_clearance cookie within {timeout_s:.0f}s")
 
 
-def _await_page(page, timeout_s: float = 45.0) -> str | None:
+async def _await_page(tab, timeout_s: float = 45.0) -> str | None:
     """Capture the article the challenge reloads after the solve. The reload can itself be
     challenged (observed 2026-09-29: clearance issued, reloaded page challenged again), so
-    re-click the widget up to two more times while the page stays on the challenge. Returns
-    None when the article never shows (the caller can still try replaying the cookie)."""
-    # playwright is already imported by the caller; this import is effectively free
-    from playwright.sync_api import Error as PlaywrightError
-
+    re-click the widget every 10 seconds while the page stays on the challenge. Returns None
+    when the article never shows (the caller can still try replaying the cookie)."""
     deadline = time.monotonic() + timeout_s
-    clicks = 0
     next_click = time.monotonic() + 10
     while time.monotonic() < deadline:
         try:
-            title = page.title().lower()
-            if title and "moment" not in title and "captcha" not in title:
-                return page.content()
-        except PlaywrightError:  # mid-navigation, title or content not readable yet
-            time.sleep(0.5)
+            title = await tab.evaluate("document.title")
+            if isinstance(title, str) and title:
+                title = title.lower()
+                if "moment" not in title and "captcha" not in title:
+                    return await tab.get_content()
+        except Exception:  # mid-navigation, title or content not readable yet
+            await asyncio.sleep(0.5)
             continue
-        if clicks < 2 and time.monotonic() >= next_click:
-            clicks += 1
-            next_click = time.monotonic() + 12
+        if time.monotonic() >= next_click:
+            next_click = time.monotonic() + 10
             try:
-                _click_checkbox(page)
-            except PlaywrightError as e:
+                await _click_checkbox(tab)
+            except Exception as e:
                 log.debug("turnstile re-click failed: %s", e)
-        time.sleep(0.5)
+        await asyncio.sleep(0.5)
     return None
