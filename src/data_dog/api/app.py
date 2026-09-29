@@ -15,6 +15,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
+from ..config import settings
 from ..db import Category, Listing, PriceObservation, ScrapeRun, get_session, init_db
 from ..scraper import Crawler
 
@@ -30,6 +31,8 @@ class CategoryOut(BaseModel):
     parent_id: int | None
     item_count: int | None
     last_scraped_at: datetime | None
+    # closing pass floor in CHF; the global default when the category has none of its own
+    outcome_price_floor: float
     url: str
 
 
@@ -134,7 +137,8 @@ def _listing_out(row: Listing) -> ListingOut:
 
 def _category_out(c: Category) -> CategoryOut:
     return CategoryOut(id=c.id, name=c.name, slug=c.slug, parent_id=c.parent_id, item_count=c.item_count,
-                       last_scraped_at=c.last_scraped_at, url=f"https://www.ricardo.ch/de/c/{c.slug}/")
+                       last_scraped_at=c.last_scraped_at, url=f"https://www.ricardo.ch/de/c/{c.slug}/",
+                       outcome_price_floor=settings.outcome_price_floor if c.outcome_price_floor is None else c.outcome_price_floor)
 
 
 def _subtree_ids(session, root_id: int) -> set[int]:

@@ -32,6 +32,8 @@ class Category(Base):
     last_scraped_at: Mapped[datetime | None] = mapped_column(DateTime)
     # True once we have fetched this category's page and therefore know its direct children
     children_known: Mapped[bool] = mapped_column(Boolean, default=False)
+    # closing pass floor in CHF for this category; NULL means settings.outcome_price_floor
+    outcome_price_floor: Mapped[float | None] = mapped_column(Float)
 
 
 class Listing(Base):
@@ -109,7 +111,7 @@ class ScrapeRun(Base):
     status: Mapped[str] = mapped_column(String, default="running")  # running | done | failed
     # full: every listing of the subtree was fetched (may close missing ones)
     # refresh: only new and soon-ending listings were fetched (never flags gone)
-    # closing: only listings above the outcome price floor ending within minutes (never flags gone)
+    # closing: only listings above the category's outcome price floor ending within minutes (never flags gone)
     kind: Mapped[str] = mapped_column(String, default="full", server_default="'full'")
     pages_fetched: Mapped[int] = mapped_column(Integer, default=0)
     items_seen: Mapped[int] = mapped_column(Integer, default=0)

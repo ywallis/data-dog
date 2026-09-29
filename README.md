@@ -12,6 +12,7 @@ uv run data-dog scrape agrar-forst-bauen-79574   # crawl one category incl. sub-
 uv run data-dog serve                            # API on http://127.0.0.1:8000, docs at /docs
 uv run data-dog refresh agrar-forst-bauen-79574  # only new + soon-ending listings (a handful of requests)
 uv run data-dog closing agrar-forst-bauen-79574  # listings >= 500 CHF ending within 15 min (one request)
+uv run data-dog set-floor agrar-forst-bauen-79574 200   # closing pass floor for this category (leave out the price to reset)
 uv run data-dog watch agrar-forst-bauen-79574 --every 3600 --full-every 86400 --closing-every 600   # refresh hourly, full crawl daily, closing pass every 10 min
 uv run data-dog article 1330616058                       # one article page (solves the Turnstile once if challenged)
 ```
@@ -104,7 +105,9 @@ last minutes. `data-dog closing <slug>` narrows that gap for the listings that m
 `sort=close_to_end` over every offer type with `range_filters.price.min=DATADOG_OUTCOME_PRICE_FLOOR`
 (500 CHF) until listings end later than `DATADOG_CLOSING_HORIZON` (15 min). Above 500 CHF the two
 crawled categories close about 900 listings a day, so that is one page per category per pass, and
-`watch --closing-every 600` runs it every ten minutes for about 300 requests a day. Below the floor
+`watch --closing-every 600` runs it every ten minutes for about 300 requests a day. `data-dog
+set-floor <slug> <chf>` gives one category its own floor (`categories.outcome_price_floor`, shown
+by `GET /categories/{id}`); `closing --floor` overrides both for one run. Below the floor
 the hourly refresh observation is all there is. Of the ended auctions with bids that finished at or
 above 500 CHF, about a quarter were observed below 500 earlier, so the floor is applied to the price
 at the time of the pass, not at the first sight.

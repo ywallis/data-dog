@@ -487,13 +487,22 @@ class Crawler:
         return run_id
 
     # -- closing pass ----------------------------------------------------------------------------
+    @staticmethod
+    def category_floor(slug: str) -> float:
+        """Closing pass floor of ``slug``: its own ``outcome_price_floor`` if set, else the global one."""
+        with get_session() as session:
+            own = session.scalars(select(Category.outcome_price_floor).where(Category.slug == slug)).first()
+        return settings.outcome_price_floor if own is None else own
+
     def closing_pass(self, slug: str, horizon: float | None = None, floor: float | None = None) -> int:
         """Re-fetch listings of any offer type priced at or above ``floor`` CHF that end within
         ``horizon`` seconds, so their outcome is derived from an observation minutes old rather
         than from the last hourly refresh. Also flags expired listings ``ended``. Never flags
-        ``gone``. Returns the scrape run id."""
+        ``gone``. Without ``floor`` the category's own floor applies, else the global one.
+        Returns the scrape run id."""
         horizon = settings.closing_horizon if horizon is None else horizon
-        floor = settings.outcome_price_floor if floor is None else floor
+        if floor is None:
+            floor = self.category_floor(slug)
         params = {"sort": "close_to_end", "range_filters.price.min": _fmt_price(floor)}
         first = self.client.fetch_category_page(slug, 1, **params)
         cid = first.category_id

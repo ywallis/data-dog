@@ -71,7 +71,7 @@ def refresh(
 def closing(
     slugs: list[str] = typer.Argument(..., help="category slugs"),
     horizon: float = typer.Option(settings.closing_horizon, help="re-fetch listings ending within this many seconds"),
-    floor: float = typer.Option(settings.outcome_price_floor, help="only listings priced at or above this many CHF"),
+    floor: float | None = typer.Option(None, help="only listings priced at or above this many CHF [default: the category's floor, see set-floor]"),
 ):
     """Observe listings above the price floor minutes before they end (about one request per
     category), so sold / unsold outcomes and final prices come from a fresh observation."""
@@ -83,11 +83,31 @@ def closing(
 
 
 @app.command()
+def set_floor(
+    slug: str,
+    floor: float | None = typer.Argument(None, help="CHF; leave out to fall back to DATADOG_OUTCOME_PRICE_FLOOR"),
+):
+    """Set the closing pass price floor of one category (used by `closing` and `watch`)."""
+    from sqlalchemy import select
+
+    from .db import Category, get_session
+
+    with get_session() as session:
+        cat = session.scalars(select(Category).where(Category.slug == slug)).first()
+        if cat is None:
+            typer.echo(f"unknown category {slug}: run sync-categories or scrape it first", err=True)
+            raise typer.Exit(1)
+        cat.outcome_price_floor = floor
+    shown = f"{floor:g} CHF" if floor is not None else f"default ({settings.outcome_price_floor:g} CHF)"
+    typer.echo(f"{slug}: closing floor {shown}")
+
+
+@app.command()
 def watch(
     slugs: list[str],
     every: int = typer.Option(3600, help="seconds between refresh passes"),
     full_every: int = typer.Option(86400, help="seconds between full crawls; passes in between are refreshes (0 = always full)"),
-    closing_every: int = typer.Option(600, help="seconds between closing passes for listings above DATADOG_OUTCOME_PRICE_FLOOR (0 = none)"),
+    closing_every: int = typer.Option(600, help="seconds between closing passes for listings above each category's floor, see set-floor (0 = none)"),
 ):
     """Keep the given categories current forever: a cheap refresh EVERY seconds, a full crawl
     once per FULL_EVERY seconds (needed to detect listings bought now or withdrawn), and in

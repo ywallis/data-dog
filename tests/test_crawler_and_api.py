@@ -354,7 +354,8 @@ def test_outcomes_are_derived_when_listings_close(tmp_db, category_html):
 
 def test_closing_pass_fetches_only_expensive_listings_ending_soon(tmp_db, category_html, monkeypatch):
     from data_dog import config
-    from data_dog.db import Listing, ScrapeRun, get_session
+    from data_dog.api import create_app
+    from data_dog.db import Category, Listing, ScrapeRun, get_session
 
     monkeypatch.setattr(config.settings, "max_items_per_query", 10_000)
     client = PagedFakeClient(category_html)
@@ -389,3 +390,14 @@ def test_closing_pass_fetches_only_expensive_listings_ending_soon(tmp_db, catego
         assert all(l.status == "active" for l in s.query(Listing).all())
     assert client.calls == 1
     assert client.last_params == {"sort": "close_to_end", "range_filters.price.min": "500"}
+
+    # a category floor applies when no floor is passed, and the API reports it
+    with get_session() as s:
+        cat = s.query(Category).filter_by(slug="agrar-forst-bauen-79574").one()
+        cat.outcome_price_floor = 1000.0
+        cat_id = cat.id
+    client.calls = 0
+    crawler.closing_pass("agrar-forst-bauen-79574", horizon=3600)
+    assert client.last_params == {"sort": "close_to_end", "range_filters.price.min": "1000"}
+    body = TestClient(create_app()).get(f"/categories/{cat_id}").json()
+    assert body["outcome_price_floor"] == 1000.0
