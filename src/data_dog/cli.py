@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import typer
 
 from .config import settings
 from .db import get_engine, init_db
+
+ZURICH = ZoneInfo("Europe/Zurich")
 
 app = typer.Typer(no_args_is_help=True, help="ricardo.ch category price scraper")
 
@@ -102,27 +106,43 @@ def set_floor(
     typer.echo(f"{slug}: closing floor {shown}")
 
 
+def last_full_slot(full_at: str, now: datetime) -> datetime:
+    """Latest moment at or before ``now`` (naive UTC) whose Zurich wall clock reads ``full_at``
+    (HH:MM), as naive UTC. A full crawl is due once none has started since then."""
+    hour, minute = (int(x) for x in full_at.split(":"))
+    local = now.replace(tzinfo=UTC).astimezone(ZURICH)
+    slot = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if slot > local:
+        slot -= timedelta(days=1)  # aware arithmetic keeps the wall clock across DST changes
+    return slot.astimezone(UTC).replace(tzinfo=None)
+
+
 @app.command()
 def watch(
     slugs: list[str],
     every: int = typer.Option(3600, help="seconds between refresh passes"),
     full_every: int = typer.Option(86400, help="seconds between full crawls; passes in between are refreshes (0 = always full)"),
     closing_every: int = typer.Option(600, help="seconds between closing passes for listings above each category's floor, see set-floor (0 = none)"),
+    full_at: str | None = typer.Option(None, help="HH:MM Zurich time: run the daily full crawl then instead of every FULL_EVERY seconds"),
 ):
     """Keep the given categories current forever: a cheap refresh EVERY seconds, a full crawl
-    once per FULL_EVERY seconds (needed to detect listings bought now or withdrawn), and in
-    between a closing pass every CLOSING_EVERY seconds for listings above the price floor that
-    are about to end (final prices)."""
-    from datetime import timedelta
-
+    once per FULL_EVERY seconds or daily at FULL_AT (needed to detect listings bought now or
+    withdrawn), and in between a closing pass every CLOSING_EVERY seconds for listings above the
+    price floor that are about to end (final prices)."""
     from sqlalchemy import select
 
     from .db import Category, ScrapeRun, get_session
     from .ricardo import RateLimitedError
     from .scraper import Crawler, utcnow
 
+    if full_at is not None:
+        try:
+            last_full_slot(full_at, utcnow())
+        except ValueError:
+            raise typer.BadParameter(f"expected HH:MM, got {full_at!r}", param_hint="--full-at")
+
     def full_is_due(slug: str) -> bool:
-        if full_every <= 0:
+        if full_at is None and full_every <= 0:
             return True
         with get_session() as session:
             cat = session.scalars(select(Category).where(Category.slug == slug)).first()
@@ -133,6 +153,8 @@ def watch(
                 .where(ScrapeRun.category_id == cat.id, ScrapeRun.status == "done", ScrapeRun.kind == "full")
                 .order_by(ScrapeRun.started_at.desc())
             ).first()
+        if full_at is not None:
+            return last is None or last < last_full_slot(full_at, utcnow())
         return last is None or last < utcnow() - timedelta(seconds=full_every)
 
     crawler = Crawler(progress=typer.echo)
@@ -146,7 +168,8 @@ def watch(
         pass_due = started - last_pass >= every
         for slug in slugs:
             try:
-                if pass_due and full_is_due(slug):
+                # with --full-at the slot is checked every tick, so the crawl starts on time
+                if (pass_due or full_at is not None) and full_is_due(slug):
                     crawler.crawl_category(slug)
                 elif pass_due:
                     crawler.refresh_category(slug)

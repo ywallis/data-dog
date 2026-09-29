@@ -13,7 +13,7 @@ uv run data-dog serve                            # API on http://127.0.0.1:8000,
 uv run data-dog refresh agrar-forst-bauen-79574  # only new + soon-ending listings (a handful of requests)
 uv run data-dog closing agrar-forst-bauen-79574  # listings >= 500 CHF ending within 15 min (one request)
 uv run data-dog set-floor agrar-forst-bauen-79574 200   # closing pass floor for this category (leave out the price to reset)
-uv run data-dog watch agrar-forst-bauen-79574 --every 3600 --full-every 86400 --closing-every 600   # refresh hourly, full crawl daily, closing pass every 10 min
+uv run data-dog watch agrar-forst-bauen-79574 --every 3600 --full-every 86400 --full-at 03:00 --closing-every 600   # refresh hourly, full crawl at 03:00, closing pass every 10 min
 uv run data-dog article 1330616058                       # one article page (solves the Turnstile once if challenged)
 ```
 
@@ -89,7 +89,10 @@ with `offer_type=auction` until listings end later than `DATADOG_REFRESH_HORIZON
 in the last hours of an auction). Expired listings are flagged `ended` from their known end date
 without any request. That is typically 5-10 requests per pass instead of 742. What a refresh
 cannot see is a listing bought now or withdrawn early (`gone`), so `watch` still runs a full
-crawl every `--full-every` seconds (default daily) and refreshes in between. Runs carry
+crawl every `--full-every` seconds (default daily) and refreshes in between. `--full-at 03:00`
+starts it at a fixed Zurich time instead: a full crawl blocks closing passes for up to 25
+minutes, and between 03:00 and 05:00 about 0.1% of auctions end per hour, against 17% between
+20:00 and 21:00. Runs carry
 `kind=full|refresh|closing`; only full runs close missing listings.
 
 **Outcomes come from the last observation, not from the article page.** Article pages
