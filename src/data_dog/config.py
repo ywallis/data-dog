@@ -24,6 +24,13 @@ class Settings(BaseSettings):
     # after each 429 the request interval grows by this factor, up to the max
     backoff_growth: float = 1.5
     max_request_interval: float = 8.0
+    # ... and shrinks by the same factor again (never below min_request_interval) after this many
+    # consecutive clean responses, so one 429 does not slow a long-running watch loop forever
+    recover_after: int = 200
+    # Retry-After above this many seconds is not waited for inside a request: the run fails
+    # (resumable) so the caller can back off as a whole. ricardo answered with 503 + 1800s and
+    # 429 + 550s after a burst; six retries of 60s against that only make it worse.
+    max_retry_after: float = 120.0
     # ricardo's search backend serves at most this many pages (60 items each) per query.
     backend_page_limit: int = 1000
     page_size: int = 60
@@ -42,6 +49,22 @@ class Settings(BaseSettings):
     # complete crawls without seeing it. Even shallow pagination misses ~0.8% of a big category
     # per pass, and one miss says little; two in a row is rare unless the listing really left.
     gone_after_misses: int = 2
+    # Incremental refresh: re-fetch listings that ended, or end, within this many seconds of the
+    # refresh. Bids land in the last hours of an auction; older listings do not move.
+    refresh_horizon: float = 2 * 3600
+    # A refresh never pages deeper than this per pass (ricardo's pagination is stable that far).
+    refresh_max_pages: int = 120
+    # Closing pass: re-fetch listings of any offer type priced at or above this many CHF that end
+    # within closing_horizon seconds, so the outcome (sold / unsold, final price) is derived from
+    # an observation at most a few minutes old. Below the floor the last refresh observation is
+    # all there is. Article pages are not fetched per listing (they need a browser-backed
+    # clearance solve, see ricardo/clearance.py), so this is the only way to get near-final
+    # prices at scale; the pass costs about one request per category per run.
+    outcome_price_floor: float = 500.0
+    closing_horizon: float = 15 * 60
+    # Article pages need a Cloudflare Turnstile solve in a real Chrome (see ricardo/clearance.py);
+    # give up when no cf_clearance cookie shows up within this many seconds.
+    clearance_timeout: float = 60.0
 
 
 settings = Settings()

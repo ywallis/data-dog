@@ -10,7 +10,10 @@ uv sync
 uv run data-dog sync-categories                  # ~1700 categories + ricardo's item counts (2 requests)
 uv run data-dog scrape agrar-forst-bauen-79574   # crawl one category incl. sub-categories (~8 min for 28k items)
 uv run data-dog serve                            # API on http://127.0.0.1:8000, docs at /docs
-uv run data-dog watch agrar-forst-bauen-79574 --every 3600   # re-crawl hourly, forever
+uv run data-dog refresh agrar-forst-bauen-79574  # only new + soon-ending listings (a handful of requests)
+uv run data-dog closing agrar-forst-bauen-79574  # listings >= 500 CHF ending within 15 min (one request)
+uv run data-dog watch agrar-forst-bauen-79574 --every 3600 --full-every 86400 --closing-every 600   # refresh hourly, full crawl daily, closing pass every 10 min
+uv run data-dog article 1330616058                       # one article page (solves the Turnstile once if challenged)
 ```
 
 Find slugs with `curl 'localhost:8000/categories?q=laptop'` after `sync-categories`, or copy them
@@ -20,12 +23,12 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /listings` | filter by `category_id` (subtree by default), `type=auction\|buy_now`, `min_price`, `max_price`, `q`, `condition`, `ending_before`, `started_after` (new on ricardo since), `first_seen_after` (new to the database since), `seen_after`, `status`; sort by price / ending soon / newest / most bids; paginated |
+| `GET /listings` | filter by `category_id` (subtree by default), `type=auction\|buy_now`, `min_price`, `max_price`, `q`, `condition`, `ending_before`, `started_after` (new on ricardo since), `first_seen_after` (new to the database since), `seen_after`, `status` (`closed` = ended or gone), `outcome=sold\|unsold\|withdrawn`; sort by price / ending soon / newest / most bids / final price; paginated |
 | `GET /listings/{id}` | one listing |
 | `GET /listings/{id}/history` | price observations over time |
 | `GET /categories` | search categories (`q`, `parent_id`, `scraped_only`) |
 | `GET /categories/{id}/stats` | count / min / max / mean / median of current prices, split auction vs buy-now |
-| `POST /scrape/{slug}` | queue a crawl (one runs at a time) |
+| `POST /scrape/{slug}` | queue a crawl (one runs at a time); `mode=refresh` for the cheap incremental pass, `mode=closing` for the final-price pass |
 | `GET /runs`, `GET /runs/{id}` | crawl history and status |
 | `GET /health` | row counts and last run time |
 
@@ -51,13 +54,63 @@ GET /listings?category_id=81990&started_after=2026-09-19T18:00:00&sort=newest
 **Access.** ricardo.ch fronts everything with a Cloudflare managed challenge: plain `curl`,
 `requests` and headless Chromium all get a captcha page. `curl_cffi` impersonating Chrome's TLS
 fingerprint passes it with no JavaScript, so the scraper is plain HTTP at ~1 request/second.
+Article pages (`/de/a/<id>/`) add an interactive Turnstile checkbox on top, which TLS
+impersonation alone does not pass. `RicardoClient.fetch_article_page` solves it in the system
+Chrome (headless, but with the headed user agent, since headless Chrome gives itself away in
+the UA) and returns the article HTML the browser renders after the click. Whether the resulting
+`cf_clearance` cookie also unlocks *further* article pages for plain curl_cffi depends on the
+IP's standing with Cloudflare: on 2026-09-28 from a calm IP one solve unlocked three article
+replays with HTTP 200, while on 2026-09-29 after a day of probing every navigation was
+re-challenged, even for the solving browser carrying a fresh clearance (the click is accepted,
+the cookie issued, and the reload challenged again). So one article costs roughly one browser
+solve (tens of seconds) and repeated solves in a short window visibly push the IP into that
+loop: this is a spot check for a handful of articles a day, not a bulk fetch.
 
-**Rate limits are per session, not per IP.** After roughly 150 requests at 1 request/second a
-session starts getting HTTP 429 while a brand-new session (fresh cookies) is served immediately.
-The client therefore starts a new session every 100 requests (`DATADOG_SESSION_ROTATE_EVERY`), and
-on a 429 it rotates, honours `Retry-After`, and permanently grows its request interval by 1.5x
-(up to `DATADOG_MAX_REQUEST_INTERVAL`). With that in place a 718-page crawl ran with zero 429s.
-Keep `DATADOG_MIN_REQUEST_INTERVAL` at 1.0 or above.
+**Rate limits.** Two layers. Per session (cookies `__cf_bm` / `_cfuvid`): after roughly 150
+requests at 1 request/second a session starts getting HTTP 429 while a brand-new session is served
+immediately, so the client starts a new session every 100 requests (`DATADOG_SESSION_ROTATE_EVERY`).
+Per IP as well: about 50 requests in 6 minutes, partly at 2 requests/second and without cookies,
+earned an HTTP 503 with `Retry-After: 1800`, then 429s, and afterwards even a fresh session got 429
+with `Retry-After: 550`. So do not lower `DATADOG_MIN_REQUEST_INTERVAL` (1.5 s, with jitter about
+1.9 s on average), do not run parallel sessions from one IP, and do not send cookie-less requests.
+On a 429 the client rotates the session, honours `Retry-After`, and grows its request interval by
+1.5x (up to `DATADOG_MAX_REQUEST_INTERVAL`); after 200 clean responses it shrinks it one step
+again, so one bad minute does not slow a `watch` loop forever. A `Retry-After` above
+`DATADOG_MAX_RETRY_AFTER` (120 s) is not waited for inside the request: the run fails with
+`RateLimitedError` (resumable), and `watch` sleeps that long before its next pass.
+
+**Fewer requests beat faster requests.** A full pass of the watches category is 742 requests and
+brings back ~50 new and ~130 changed listings; the wall time is entirely the request interval.
+`data-dog refresh <slug>` fetches only what can have changed since the previous run: `sort=newest`
+pages until a page holds nothing that started after that run began, then `sort=close_to_end`
+with `offer_type=auction` until listings end later than `DATADOG_REFRESH_HORIZON` (2 h; bids land
+in the last hours of an auction). Expired listings are flagged `ended` from their known end date
+without any request. That is typically 5-10 requests per pass instead of 742. What a refresh
+cannot see is a listing bought now or withdrawn early (`gone`), so `watch` still runs a full
+crawl every `--full-every` seconds (default daily) and refreshes in between. Runs carry
+`kind=full|refresh|closing`; only full runs close missing listings.
+
+**Outcomes come from the last observation, not from the article page.** Article pages
+(`/de/a/<id>/`) sit behind an interactive Cloudflare challenge that the category pages do not
+have; they are fetchable (see Access) but the crawler does not fetch them per listing. When a
+listing leaves `active` the crawler derives `outcome`,
+`final_price` and `outcome_at` from what it last saw: an ended auction with bids is `sold` at the
+last bid seen, one without bids `unsold`; a listing with a buy-now option that vanishes before its
+end date is `sold` at the buy-now price, an auction without one `withdrawn`. A listing seen again
+loses its outcome. Two limits: a buy-now purchase cannot be told from a withdrawal by the seller,
+and bids placed after the last observation are invisible, which matters because bids land in the
+last minutes. `data-dog closing <slug>` narrows that gap for the listings that matter: it walks
+`sort=close_to_end` over every offer type with `range_filters.price.min=DATADOG_OUTCOME_PRICE_FLOOR`
+(500 CHF) until listings end later than `DATADOG_CLOSING_HORIZON` (15 min). Above 500 CHF the two
+crawled categories close about 900 listings a day, so that is one page per category per pass, and
+`watch --closing-every 600` runs it every ten minutes for about 300 requests a day. Below the floor
+the hourly refresh observation is all there is. Of the ended auctions with bids that finished at or
+above 500 CHF, about a quarter were observed below 500 earlier, so the floor is applied to the price
+at the time of the pass, not at the first sight.
+
+Not worth it: the `RSC: 1` request header returns the bare server-component stream (270 KB
+instead of 910 KB, same data, parseable by `find_srp_data` directly) but wall time is the
+interval, not the transfer. No `page_size` parameter changes the 60 items per page.
 
 **Resuming.** A failed run keeps everything it stored. `data-dog scrape <slug> --resume` continues
 the latest failed run of that slug from the next page, keeping its original start time so that
@@ -107,22 +160,23 @@ read while a crawl writes.
   `missed_runs` counter. `ended`: missing from a crawl and past its end date. `gone`: not yet due
   but missed by `DATADOG_GONE_AFTER_MISSES` (2) consecutive complete crawls, i.e. bought now or
   withdrawn. `active` with `missed_runs=1` means "not seen in the latest crawl, probably a
-  pagination miss". A listing seen again always returns to `active`.
+  pagination miss". A listing seen again always returns to `active`. `outcome` (`sold`, `unsold`,
+  `withdrawn`), `final_price` and `outcome_at` are derived when the listing closes, see above.
 * `price_observations`: append-only; a row on first sight and whenever bid, buy-now price or
   bid count changes. Re-crawls of unchanged listings add nothing.
 * `categories`: tree + ricardo's counts, filled from the sitemaps and lazily from breadcrumbs.
-* `scrape_runs`: one row per crawl with counters and errors.
+* `scrape_runs`: one row per crawl with counters, errors and `kind` (`full`, `refresh` or `closing`).
 
 ## Layout
 
 ```
 src/data_dog/
   config.py          settings (env prefix DATADOG_)
-  ricardo/           HTTP client (curl_cffi) + page parser + pydantic models
+  ricardo/           HTTP client (curl_cffi) + page parser + pydantic models + Turnstile solver
   db/                SQLAlchemy models + session
   scraper/crawler.py category crawl, subtree split, upserts, close-out of missing listings
   api/app.py         FastAPI
-  cli.py             data-dog sync-categories | discover | scrape | watch | serve
+  cli.py             data-dog sync-categories | discover | scrape | refresh | closing | watch | serve
 tests/               parser tests on a real page fixture, crawler + API tests with a fake client
 ```
 
@@ -136,8 +190,11 @@ Pick the categories you care about and `watch` them.
 ## Not done yet / next steps
 
 * Scheduler beyond the `watch` loop (systemd timer or cron calling `data-dog scrape`).
-* Incremental refresh: without a working sort parameter every refresh is a full pass. Splitting a
-  crawl by `offer_type=auction` lets auctions be refreshed more often than fixed-price items.
+* Watch whether `cf_clearance` replay becomes viable again from a rested IP (see Access); only
+  then would fetching closing auctions' article pages be a way to final prices from the last
+  minutes. At one browser solve per article it is not.
+* Refresh tuning: measure how many `close_to_end` pages an hourly pass really needs, and whether
+  a category's price-slice plan can be cached between full crawls (saves ~25 probe requests).
 * Auth / rate limiting on the API if it is exposed beyond localhost.
 * Category tree is only complete for subtrees you have crawled or run `discover` on; `parent_id`
   is unknown for sitemap-only rows.

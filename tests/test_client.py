@@ -1,7 +1,8 @@
 """Retry / rate-limit behaviour of RicardoClient with a fake HTTP session (no network)."""
 
 from data_dog import config
-from data_dog.ricardo.client import RicardoClient
+from data_dog.ricardo.clearance import Clearance
+from data_dog.ricardo.client import ChallengeError, RicardoClient
 
 
 class FakeResponse:
@@ -9,10 +10,17 @@ class FakeResponse:
         self.status_code, self.text, self.headers = status, text, headers or {}
 
 
+class FakeCookies(dict):
+    def set(self, key, value):
+        self[key] = value
+
+
 class FakeSession:
     def __init__(self, script):
         self.script = list(script)
         self.calls = 0
+        self.headers = {}
+        self.cookies = FakeCookies()
 
     def get(self, url, timeout):
         self.calls += 1
@@ -57,3 +65,133 @@ def test_gives_up_after_max_retries(monkeypatch):
     monkeypatch.setattr(client, "_session", FakeSession([FakeResponse(500), FakeResponse(500)]))
     with pytest.raises(RuntimeError, match="HTTP 500"):
         client.get("https://example/x")
+
+
+def test_retry_after_on_503_is_honoured(monkeypatch):
+    monkeypatch.setattr(config.settings, "session_rotate_every", 0)
+    sleeps = []
+    monkeypatch.setattr("data_dog.ricardo.client.time.sleep", lambda s: sleeps.append(s))
+    client = RicardoClient(min_interval=0)
+    monkeypatch.setattr(client, "_session", FakeSession([FakeResponse(503, headers={"retry-after": "7"}), FakeResponse(200, "ok")]))
+    assert client.get("https://example/x") == "ok"
+    assert sleeps == [7.0]
+
+
+def test_long_retry_after_fails_fast(monkeypatch):
+    import pytest
+
+    from data_dog.ricardo.client import RateLimitedError
+
+    monkeypatch.setattr(config.settings, "session_rotate_every", 0)
+    monkeypatch.setattr(config.settings, "max_retry_after", 120)
+    sleeps = []
+    monkeypatch.setattr("data_dog.ricardo.client.time.sleep", lambda s: sleeps.append(s))
+    client = RicardoClient(min_interval=1.0)
+    fresh = FakeSession([FakeResponse(200, "never")])
+    monkeypatch.setattr(client, "_new_session", lambda: fresh)
+    monkeypatch.setattr(client, "_session", FakeSession([FakeResponse(503, headers={"retry-after": "1800"})]))
+    with pytest.raises(RateLimitedError) as e:
+        client.get("https://example/x")
+    assert e.value.retry_after == 1800
+    assert sleeps == [] and fresh.calls == 0  # no retry, no waiting inside the request
+    assert client.min_interval == 1.5  # still counts as a slow-down
+
+
+def test_interval_recovers_after_clean_responses(monkeypatch):
+    monkeypatch.setattr(config.settings, "session_rotate_every", 0)
+    monkeypatch.setattr(config.settings, "recover_after", 3)
+    monkeypatch.setattr("data_dog.ricardo.client.time.sleep", lambda s: None)
+    client = RicardoClient(min_interval=1.0)
+    script = [FakeResponse(429), FakeResponse(429)] + [FakeResponse(200)] * 10
+    session = FakeSession(script)
+    monkeypatch.setattr(client, "_new_session", lambda: session)
+    monkeypatch.setattr(client, "_session", session)
+    client.get("https://example/1")  # two 429s then 200: 1.0 -> 1.5 -> 2.25
+    assert client.min_interval == 2.25
+    for _ in range(2):
+        client.get("https://example/2")  # 3 clean responses in total -> one step back
+    assert client.min_interval == 1.5
+    for _ in range(3):
+        client.get("https://example/3")  # 3 more -> base, never below
+    assert client.min_interval == 1.0
+    for _ in range(3):
+        client.get("https://example/4")
+    assert client.min_interval == 1.0
+
+
+CHALLENGE = FakeResponse(429, "<title>Ricardo Captcha</title>")
+
+
+def _client_with_session(monkeypatch, session):
+    monkeypatch.setattr(config.settings, "session_rotate_every", 0)
+    monkeypatch.setattr("data_dog.ricardo.client.time.sleep", lambda s: None)
+    client = RicardoClient(min_interval=0)
+    monkeypatch.setattr(client, "_session", session)
+    return client
+
+
+def test_article_page_passes_plain_when_not_challenged(monkeypatch):
+    import pytest
+
+    client = _client_with_session(monkeypatch, FakeSession([FakeResponse(200, "article")]))
+    monkeypatch.setattr(
+        "data_dog.ricardo.client.solve_clearance", lambda url, **kw: pytest.fail("no solve needed")
+    )
+    assert client.fetch_article_page("42") == "article"
+    assert client._clearance is None
+
+
+def test_article_page_uses_the_page_the_solving_browser_rendered(monkeypatch):
+    session = FakeSession([CHALLENGE])
+    client = _client_with_session(monkeypatch, session)
+    monkeypatch.setattr(client, "_new_session", lambda: session)
+    solves = []
+
+    def fake_solve(url, **kw):
+        solves.append(url)
+        return Clearance(cookie="cf-cookie", user_agent="UA/1.0", page_html="<html>article</html>")
+
+    monkeypatch.setattr("data_dog.ricardo.client.solve_clearance", fake_solve)
+    assert client.fetch_article_page("42") == "<html>article</html>"
+    assert solves == ["https://www.ricardo.ch/de/a/42/"]
+    assert session.calls == 1  # no replay needed: the browser already has the page
+    assert client._clearance is not None
+
+
+def test_article_page_replays_clearance_when_browser_returns_no_page(monkeypatch):
+    session = FakeSession([CHALLENGE, FakeResponse(200, "article")])
+    client = _client_with_session(monkeypatch, session)
+    monkeypatch.setattr(client, "_new_session", lambda: session)
+    solves = []
+
+    def fake_solve(url, **kw):
+        solves.append(url)
+        return Clearance(cookie="cf-cookie", user_agent="UA/1.0")  # no page_html
+
+    monkeypatch.setattr("data_dog.ricardo.client.solve_clearance", fake_solve)
+    assert client.fetch_article_page("42") == "article"
+    assert solves == ["https://www.ricardo.ch/de/a/42/"]
+    assert client._clearance == Clearance(cookie="cf-cookie", user_agent="UA/1.0")
+
+
+def test_clearance_is_baked_into_new_sessions():
+    client = RicardoClient(min_interval=0)
+    client._clearance = Clearance(cookie="cf-cookie", user_agent="UA/1.0")
+    session = client._new_session()
+    assert session.headers["user-agent"] == "UA/1.0"  # bound to the cookie, set together
+    assert session.cookies.get("cf_clearance") == "cf-cookie"
+
+
+def test_article_page_raises_and_drops_clearance_when_rejected(monkeypatch):
+    import pytest
+
+    session = FakeSession([CHALLENGE, CHALLENGE])
+    client = _client_with_session(monkeypatch, session)
+    monkeypatch.setattr(client, "_new_session", lambda: session)
+    monkeypatch.setattr(
+        "data_dog.ricardo.client.solve_clearance",
+        lambda url, **kw: Clearance(cookie="cf-cookie", user_agent="UA/1.0"),
+    )
+    with pytest.raises(ChallengeError):
+        client.fetch_article_page("42")
+    assert client._clearance is None  # a rejected cookie is not carried around

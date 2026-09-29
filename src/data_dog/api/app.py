@@ -53,6 +53,13 @@ class ListingOut(BaseModel):
     status: str
     # consecutive complete crawls that did not see this listing (0 = seen in the latest one)
     missed_runs: int
+    # set once the listing is ended or gone, derived from the last observation before it closed:
+    # sold (final_price = last bid seen, or the buy-now price), unsold, withdrawn. Listings
+    # observed in a closing pass (priced >= DATADOG_OUTCOME_PRICE_FLOOR) were seen minutes before
+    # the end; cheaper ones may miss late bids.
+    outcome: Literal["sold", "unsold", "withdrawn"] | None
+    final_price: float | None
+    outcome_at: datetime | None
 
 
 class ListingsPage(BaseModel):
@@ -99,6 +106,7 @@ class RunOut(BaseModel):
     slug: str
     category_id: int | None
     status: str
+    kind: str  # full | refresh | closing
     started_at: datetime
     finished_at: datetime | None
     pages_fetched: int
@@ -120,7 +128,7 @@ def _listing_out(row: Listing) -> ListingOut:
         bids_count=row.bids_count, has_auction=row.has_auction, has_buy_now=row.has_buy_now,
         condition=row.condition, seller_id=row.seller_id, start_date=row.start_date, end_date=row.end_date,
         first_seen_at=row.first_seen_at, last_seen_at=row.last_seen_at, status=row.status,
-        missed_runs=row.missed_runs or 0,
+        missed_runs=row.missed_runs or 0, outcome=row.outcome, final_price=row.final_price, outcome_at=row.outcome_at,
     )
 
 
@@ -151,10 +159,15 @@ def _stats(prices: list[float]) -> PriceStats:
 _scrape_lock = threading.Lock()  # one crawl at a time; be polite to ricardo
 
 
-def _run_crawl(slug: str) -> None:
+def _run_crawl(slug: str, mode: str = "full") -> None:
     with _scrape_lock:
         try:
-            Crawler().crawl_category(slug)
+            if mode == "refresh":
+                Crawler().refresh_category(slug)
+            elif mode == "closing":
+                Crawler().closing_pass(slug)
+            else:
+                Crawler().crawl_category(slug)
         except Exception:  # the run row records the error
             log.exception("crawl of %s failed", slug)
 
@@ -240,7 +253,8 @@ def create_app() -> FastAPI:
     def list_listings(
         category_id: int | None = None,
         include_subcategories: bool = True,
-        status: Literal["active", "ended", "gone", "any"] = "active",
+        status: Literal["active", "ended", "gone", "closed", "any"] = Query("active", description="closed = ended or gone"),
+        outcome: Literal["sold", "unsold", "withdrawn"] | None = Query(None, description="only closed listings with this outcome"),
         type: Literal["auction", "buy_now", "any"] = Query(
             "any",
             description="auction = listings with an auction, priced by bid_price; buy_now = listings that can be "
@@ -255,7 +269,7 @@ def create_app() -> FastAPI:
         started_after: datetime | None = Query(None, description="ricardo listing start time after this (new on ricardo since ...)"),
         first_seen_after: datetime | None = Query(None, description="first stored by a crawl after this time (new to this database since ...)"),
         seen_after: datetime | None = Query(None, description="still observed in a crawl after this time"),
-        sort: Literal["price_asc", "price_desc", "ending_soon", "newest", "most_bids"] = "ending_soon",
+        sort: Literal["price_asc", "price_desc", "ending_soon", "newest", "most_bids", "final_price_desc"] = "ending_soon",
         limit: int = Query(100, le=1000),
         offset: int = Query(0, ge=0),
     ):
@@ -264,8 +278,12 @@ def create_app() -> FastAPI:
             if category_id is not None:
                 ids = _subtree_ids(s, category_id) if include_subcategories else {category_id}
                 stmt = stmt.where(Listing.category_id.in_(ids))
-            if status != "any":
+            if status == "closed":
+                stmt = stmt.where(Listing.status.in_(("ended", "gone")))
+            elif status != "any":
                 stmt = stmt.where(Listing.status == status)
+            if outcome is not None:
+                stmt = stmt.where(Listing.outcome == outcome)
             if type == "auction":
                 stmt = stmt.where(Listing.has_auction.is_(True))
                 price_col, price_basis = Listing.bid_price, "bid_price"
@@ -297,6 +315,7 @@ def create_app() -> FastAPI:
                 "ending_soon": Listing.end_date.asc().nulls_last(),
                 "newest": Listing.start_date.desc().nulls_last(),
                 "most_bids": Listing.bids_count.desc(),
+                "final_price_desc": Listing.final_price.desc().nulls_last(),
             }[sort]
             rows = s.scalars(stmt.order_by(order, Listing.id).limit(limit).offset(offset)).all()
             return ListingsPage(total=total or 0, limit=limit, offset=offset, price_basis=price_basis, items=[_listing_out(r) for r in rows])
@@ -320,10 +339,18 @@ def create_app() -> FastAPI:
             return [ObservationOut(observed_at=r.observed_at, bid_price=r.bid_price, buy_now_price=r.buy_now_price, bids_count=r.bids_count) for r in rows]
 
     @app.post("/scrape/{slug}", status_code=202)
-    def trigger_scrape(slug: str, background: BackgroundTasks):
+    def trigger_scrape(
+        slug: str,
+        background: BackgroundTasks,
+        mode: Literal["full", "refresh", "closing"] = Query(
+            "full",
+            description="full: every listing (slow, detects gone); refresh: new + ending-soon only (a few requests); "
+            "closing: listings above the price floor ending within minutes (about one request)",
+        ),
+    ):
         """Queue a crawl of a category slug, e.g. ``agrar-forst-bauen-79574``. Crawls run one at a time."""
-        background.add_task(_run_crawl, slug)
-        return {"queued": slug}
+        background.add_task(_run_crawl, slug, mode)
+        return {"queued": slug, "mode": mode}
 
     @app.get("/runs", response_model=list[RunOut])
     def list_runs(limit: int = Query(50, le=500)):

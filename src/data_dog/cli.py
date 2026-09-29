@@ -53,21 +53,110 @@ def scrape(
 
 
 @app.command()
-def watch(slugs: list[str], every: int = typer.Option(3600, help="seconds between crawls")):
-    """Re-crawl the given categories forever, EVERY seconds apart."""
+def refresh(
+    slugs: list[str] = typer.Argument(..., help="category slugs"),
+    horizon: float = typer.Option(settings.refresh_horizon, help="also re-fetch auctions ending within this many seconds"),
+):
+    """Fetch only listings that are new since the last run or end soon (a few requests instead of
+    hundreds). Flags expired listings ended; never flags gone. Falls back to a full crawl for a
+    category that was never crawled."""
     from .scraper import Crawler
 
     crawler = Crawler(progress=typer.echo)
+    for slug in slugs:
+        crawler.refresh_category(slug, horizon=horizon)
+
+
+@app.command()
+def closing(
+    slugs: list[str] = typer.Argument(..., help="category slugs"),
+    horizon: float = typer.Option(settings.closing_horizon, help="re-fetch listings ending within this many seconds"),
+    floor: float = typer.Option(settings.outcome_price_floor, help="only listings priced at or above this many CHF"),
+):
+    """Observe listings above the price floor minutes before they end (about one request per
+    category), so sold / unsold outcomes and final prices come from a fresh observation."""
+    from .scraper import Crawler
+
+    crawler = Crawler(progress=typer.echo)
+    for slug in slugs:
+        crawler.closing_pass(slug, horizon=horizon, floor=floor)
+
+
+@app.command()
+def watch(
+    slugs: list[str],
+    every: int = typer.Option(3600, help="seconds between refresh passes"),
+    full_every: int = typer.Option(86400, help="seconds between full crawls; passes in between are refreshes (0 = always full)"),
+    closing_every: int = typer.Option(600, help="seconds between closing passes for listings above DATADOG_OUTCOME_PRICE_FLOOR (0 = none)"),
+):
+    """Keep the given categories current forever: a cheap refresh EVERY seconds, a full crawl
+    once per FULL_EVERY seconds (needed to detect listings bought now or withdrawn), and in
+    between a closing pass every CLOSING_EVERY seconds for listings above the price floor that
+    are about to end (final prices)."""
+    from datetime import timedelta
+
+    from sqlalchemy import select
+
+    from .db import Category, ScrapeRun, get_session
+    from .ricardo import RateLimitedError
+    from .scraper import Crawler, utcnow
+
+    def full_is_due(slug: str) -> bool:
+        if full_every <= 0:
+            return True
+        with get_session() as session:
+            cat = session.scalars(select(Category).where(Category.slug == slug)).first()
+            if cat is None:
+                return True
+            last = session.scalars(
+                select(ScrapeRun.started_at)
+                .where(ScrapeRun.category_id == cat.id, ScrapeRun.status == "done", ScrapeRun.kind == "full")
+                .order_by(ScrapeRun.started_at.desc())
+            ).first()
+        return last is None or last < utcnow() - timedelta(seconds=full_every)
+
+    crawler = Crawler(progress=typer.echo)
+    tick = closing_every if 0 < closing_every < every else every
+    # a closing pass must see everything that ends before the next tick, plus slack for a slow tick
+    closing_horizon = max(settings.closing_horizon, tick + 300)
+    last_pass = float("-inf")
     while True:
         started = time.monotonic()
+        penalty = 0.0
+        pass_due = started - last_pass >= every
         for slug in slugs:
             try:
-                crawler.crawl_category(slug)
+                if pass_due and full_is_due(slug):
+                    crawler.crawl_category(slug)
+                elif pass_due:
+                    crawler.refresh_category(slug)
+                elif closing_every > 0:
+                    crawler.closing_pass(slug, horizon=closing_horizon)
+            except RateLimitedError as e:  # ricardo named a wait: back off the whole loop
+                penalty = max(penalty, e.retry_after)
+                typer.echo(f"{slug}: rate limited, {e}", err=True)
             except Exception as e:  # keep the loop alive; the run row has the error
                 typer.echo(f"{slug}: FAILED {e}", err=True)
-        sleep = max(0.0, every - (time.monotonic() - started))
+        if pass_due:
+            last_pass = started
+        sleep = max(penalty, tick - (time.monotonic() - started), 0.0)
         typer.echo(f"sleeping {sleep:.0f}s")
         time.sleep(sleep)
+
+
+@app.command()
+def article(article_id: str):
+    """Fetch one article page and print its title. Article pages sit behind a Turnstile
+    challenge, so a challenged call costs one solve in a real Chrome (tens of seconds); a spot
+    check, not a bulk fetch, and a quick way to see whether this IP is in Cloudflare's good
+    graces."""
+    import re
+
+    from .ricardo import RicardoClient
+
+    html = RicardoClient().fetch_article_page(article_id)
+    m = re.search(r"<title>(.*?)</title>", html, re.DOTALL)
+    typer.echo(f"{len(html)} bytes, title: {m.group(1).strip() if m else '?'}")
 
 
 @app.command()

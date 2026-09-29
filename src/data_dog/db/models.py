@@ -60,6 +60,17 @@ class Listing(Base):
     status: Mapped[str] = mapped_column(String, default="active", index=True)
     # consecutive complete crawls of its category that did not see this listing; 0 when seen
     missed_runs: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Set when the listing leaves ``active``, derived from the last observation (ricardo's article
+    # pages are not reachable, see crawler docs), cleared if it is seen again:
+    #   sold       ended auction with at least one bid (final_price = last bid seen), or a listing
+    #              with a buy-now option that vanished before its end date (final_price = buy-now)
+    #   unsold     reached its end date without a bid / without being bought
+    #   withdrawn  auction without buy-now option that vanished before its end date
+    # outcome_at is the end date for ended listings; for gone ones it is the last time the listing
+    # was seen, i.e. a lower bound for when it left.
+    outcome: Mapped[str | None] = mapped_column(String, index=True)
+    final_price: Mapped[float | None] = mapped_column(Float)
+    outcome_at: Mapped[datetime | None] = mapped_column(DateTime)
     is_promo: Mapped[bool] = mapped_column(Boolean, default=False)
     image: Mapped[str | None] = mapped_column(Text)
 
@@ -96,6 +107,10 @@ class ScrapeRun(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
     status: Mapped[str] = mapped_column(String, default="running")  # running | done | failed
+    # full: every listing of the subtree was fetched (may close missing ones)
+    # refresh: only new and soon-ending listings were fetched (never flags gone)
+    # closing: only listings above the outcome price floor ending within minutes (never flags gone)
+    kind: Mapped[str] = mapped_column(String, default="full", server_default="'full'")
     pages_fetched: Mapped[int] = mapped_column(Integer, default=0)
     items_seen: Mapped[int] = mapped_column(Integer, default=0)
     items_new: Mapped[int] = mapped_column(Integer, default=0)

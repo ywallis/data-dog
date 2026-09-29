@@ -3,7 +3,8 @@
 ricardo.ch sits behind a Cloudflare managed challenge that blocks plain ``curl``/``requests`` and
 headless Chromium. Impersonating a real browser's TLS fingerprint with ``curl_cffi`` passes it
 without any JavaScript execution, which keeps the scraper cheap. Be polite: one request per
-second is fine, the limits beyond that are unknown.
+second is fine, the limits beyond that are unknown. Article pages add an interactive Turnstile
+challenge on top; ``clearance.py`` solves it for a ``cf_clearance`` cookie.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from urllib.parse import urlencode
 from curl_cffi import requests
 
 from ..config import settings
+from .clearance import Clearance, solve_clearance
 from .models import SrpPage
 from .parser import ParseError, parse_srp_html
 
@@ -25,6 +27,15 @@ log = logging.getLogger(__name__)
 
 class ChallengeError(RuntimeError):
     """We were served the Cloudflare / 'Ricardo Captcha' page instead of content."""
+
+
+class RateLimitedError(RuntimeError):
+    """ricardo asked us to stay away for longer than ``max_retry_after``. ``retry_after`` is the
+    number of seconds it named; callers should back off as a whole (the run stays resumable)."""
+
+    def __init__(self, url: str, status: int, retry_after: float):
+        super().__init__(f"HTTP {status} on {url}: Retry-After {retry_after:.0f}s")
+        self.retry_after = retry_after
 
 
 class RicardoClient:
@@ -38,17 +49,29 @@ class RicardoClient:
         self.base_url = (base_url or settings.base_url).rstrip("/")
         self.locale = locale or settings.locale
         self.min_interval = settings.min_request_interval if min_interval is None else min_interval
+        self._base_interval = self.min_interval
+        self._clean_responses = 0  # consecutive 200s since the last slow-down
         self._impersonate = impersonate or settings.impersonate
+        self._clearance: Clearance | None = None
         self._session = self._new_session()
         self._requests_in_session = 0
         self._lock = threading.Lock()
         self._last_request = 0.0
 
     def _new_session(self) -> requests.Session:
-        return requests.Session(
-            impersonate=self._impersonate,
-            headers={"Accept-Language": f"{self.locale}-CH,{self.locale};q=0.9,en;q=0.5"},
-        )
+        headers = {"Accept-Language": f"{self.locale}-CH,{self.locale};q=0.9,en;q=0.5"}
+        cookies: dict[str, str] = {}
+        if self._clearance is not None:
+            # cf_clearance is bound to the user agent the solving browser used, and Cloudflare
+            # fingerprints the header order, so both go in at construction time.
+            headers["User-Agent"] = self._clearance.user_agent
+            cookies["cf_clearance"] = self._clearance.cookie
+        return requests.Session(impersonate=self._impersonate, headers=headers, cookies=cookies)
+
+    def _solve_clearance(self, url: str) -> Clearance:
+        self._clearance = solve_clearance(url, timeout_s=settings.clearance_timeout)
+        self.rotate_session("fresh cf_clearance")
+        return self._clearance
 
     def rotate_session(self, reason: str = "") -> None:
         log.info("starting a new session%s", f" ({reason})" if reason else "")
@@ -66,12 +89,27 @@ class RicardoClient:
             self._last_request = time.monotonic()
 
     def _slow_down(self) -> None:
+        self._clean_responses = 0
         new = min(settings.max_request_interval, self.min_interval * settings.backoff_growth)
         if new != self.min_interval:
             log.info("request interval %.1fs -> %.1fs", self.min_interval, new)
             self.min_interval = new
 
-    def get(self, url: str) -> str:
+    def _recover(self) -> None:
+        """Undo one slow-down step after ``recover_after`` consecutive clean responses."""
+        self._clean_responses += 1
+        if self._clean_responses < settings.recover_after or self.min_interval <= self._base_interval:
+            return
+        self._clean_responses = 0
+        new = max(self._base_interval, self.min_interval / settings.backoff_growth)
+        log.info("request interval %.1fs -> %.1fs (recovered)", self.min_interval, new)
+        self.min_interval = new
+
+    def get(self, url: str, *, fail_fast_on_challenge: bool = False) -> str:
+        """GET ``url`` with throttling, session rotation and retries. With
+        ``fail_fast_on_challenge`` a captcha page raises ``ChallengeError`` on first sight
+        instead of going through the rotate-and-back-off retry dance (the caller re-solves the
+        challenge instead)."""
         last_exc: Exception | None = None
         for attempt in range(settings.max_retries + 1):
             if settings.session_rotate_every and self._requests_in_session >= settings.session_rotate_every:
@@ -86,20 +124,34 @@ class RicardoClient:
                 log.warning("request error on %s (attempt %d): %s", url, attempt + 1, e)
             else:
                 if r.status_code == 200:
+                    self._recover()
                     return r.text
                 if r.status_code == 404:
                     raise FileNotFoundError(url)
                 challenged = "Just a moment" in r.text or "Ricardo Captcha" in r.text
                 if challenged:
                     last_exc = ChallengeError(f"{r.status_code} challenge on {url}")
+                    if fail_fast_on_challenge:
+                        raise last_exc
                 else:
                     last_exc = RuntimeError(f"HTTP {r.status_code} on {url}")
                 log.warning("%s (attempt %d)", last_exc, attempt + 1)
+                # Retry-After is set on 429 and on the 503 that follows a burst; honour it on
+                # any status. Beyond the cap, waiting inside one request is pointless: fail the
+                # run (it is resumable) so the caller backs off as a whole.
+                retry_after = r.headers.get("retry-after")
+                named = float(retry_after) if retry_after and retry_after.isdigit() else None
+                if named is not None and named > settings.max_retry_after:
+                    self._slow_down()
+                    self.rotate_session(f"HTTP {r.status_code}, Retry-After {named:.0f}s")
+                    raise RateLimitedError(url, r.status_code, named)
+                if named is not None:
+                    wait = named
                 if r.status_code == 429 or challenged:
-                    # limits are per session: a new one is usually served right away, but also
-                    # honour Retry-After and get permanently slower so it happens less often.
-                    retry_after = r.headers.get("retry-after")
-                    wait = float(retry_after) if retry_after and retry_after.isdigit() else 15.0 * (attempt + 1)
+                    # a fresh session is usually served right away, but also get slower so it
+                    # happens less often; the interval recovers after clean responses.
+                    if named is None:
+                        wait = 15.0 * (attempt + 1)
                     self._slow_down()
                     self.rotate_session(f"HTTP {r.status_code}")
             time.sleep(wait)
@@ -107,6 +159,34 @@ class RicardoClient:
         raise last_exc
 
     # -- ricardo specific --------------------------------------------------------------------
+    def article_url(self, article_id: str) -> str:
+        return f"{self.base_url}/{self.locale}/a/{article_id}/"
+
+    def fetch_article_page(self, article_id: str) -> str:
+        """Fetch one article (item detail) page. Article pages sit behind an interactive
+        Cloudflare Turnstile challenge that TLS impersonation alone does not pass. ricardo
+        currently re-challenges the next navigation even with a fresh cf_clearance, so the
+        reliable payload is the page the solving browser itself renders after the click; the
+        replay with the clearance cookie is kept as a fallback because it did work for a window
+        on 2026-09-28 and may again. When the IP is in Cloudflare's doghouse the reloaded page
+        is challenged again, nothing renders, and this raises ChallengeError. One article
+        therefore costs roughly one browser solve (tens of seconds), which makes this a spot
+        check, not a bulk fetch."""
+        url = self.article_url(article_id)
+        try:
+            return self.get(url, fail_fast_on_challenge=True)
+        except ChallengeError:
+            pass
+        log.info("article page challenged, solving the turnstile in a real chrome")
+        clearance = self._solve_clearance(url)
+        if clearance.page_html is not None and "Ricardo Captcha" not in clearance.page_html:
+            return clearance.page_html
+        try:
+            return self.get(url, fail_fast_on_challenge=True)
+        except ChallengeError:
+            self._clearance = None  # do not carry a cookie ricardo rejects
+            raise
+
     def category_url(self, slug: str, page: int = 1, **params: str) -> str:
         q = {k: v for k, v in params.items() if v is not None}
         if page > 1:

@@ -8,9 +8,17 @@ from data_dog.ricardo import parse_srp_html
 from data_dog.scraper import Crawler
 
 
+def _shift_end_dates(page):
+    """The fixture page is a snapshot; its listings have long ended. Move every end date so the
+    earliest is a day from now, otherwise the expired sweep closes them on the first crawl."""
+    ends = [a.end_date for a in page.articles if a.end_date]
+    delta = (datetime.now(UTC) + timedelta(days=1)) - min(ends)
+    return page.model_copy(update={"articles": [a.model_copy(update={"end_date": a.end_date + delta}) if a.end_date else a for a in page.articles]})
+
+
 class FakeClient:
     def __init__(self, html: str):
-        self.page = parse_srp_html(html, slug="agrar-forst-bauen-79574")
+        self.page = _shift_end_dates(parse_srp_html(html, slug="agrar-forst-bauen-79574"))
         self.calls = 0
 
     def fetch_category_page(self, slug, page=1, **params):
@@ -19,7 +27,7 @@ class FakeClient:
         arts = self.page.articles
         lo, hi = params.get("range_filters.price.min"), params.get("range_filters.price.max")
         if lo is not None:
-            arts = [a for a in arts if a.current_price is not None and float(lo) <= a.current_price <= float(hi)]
+            arts = [a for a in arts if a.current_price is not None and float(lo) <= a.current_price <= float(hi or "inf")]
         if params.get("offer_type") == "auction":
             arts = [a for a in arts if a.has_auction]
         elif params.get("offer_type") == "fixed_price":
@@ -203,3 +211,181 @@ def test_new_since_filters(tmp_db, category_html):
     just_after = (datetime.fromisoformat(first_seen) + timedelta(hours=1)).isoformat()
     assert api.get("/listings", params={"first_seen_after": just_before, "status": "any"}).json()["total"] == 60
     assert api.get("/listings", params={"first_seen_after": just_after, "status": "any"}).json()["total"] == 0
+
+
+class PagedFakeClient(FakeClient):
+    """Serves the fixture in pages of 10, honouring ``sort`` (newest / close_to_end) and
+    ``offer_type=auction``, so refresh stop conditions can be exercised."""
+
+    PAGE = 10
+
+    def fetch_category_page(self, slug, page=1, **params):
+        self.calls += 1
+        self.last_params = params
+        arts = list(self.page.articles)
+        if params.get("offer_type") == "auction":
+            arts = [a for a in arts if a.has_auction]
+        if (lo := params.get("range_filters.price.min")) is not None:
+            arts = [a for a in arts if a.current_price is not None and a.current_price >= float(lo)]
+        far = datetime.max.replace(tzinfo=UTC)
+        if params.get("sort") == "newest":
+            arts.sort(key=lambda a: a.start_date or datetime.min.replace(tzinfo=UTC), reverse=True)
+        elif params.get("sort") == "close_to_end":
+            arts.sort(key=lambda a: a.end_date or far)
+        arts = [a for a in arts if not a.is_promo]  # keep the order simple: no pinned promos
+        chunk = arts[(page - 1) * self.PAGE : page * self.PAGE]
+        return self.page.model_copy(update={"page": page, "page_size": self.PAGE, "articles": chunk, "total_articles_count": len(arts)})
+
+
+def test_refresh_fetches_only_new_and_ending_soon(tmp_db, category_html, monkeypatch):
+    from sqlalchemy import func, select
+
+    from data_dog import config
+    from data_dog.db import Listing, PriceObservation, ScrapeRun, get_session
+
+    monkeypatch.setattr(config.settings, "max_items_per_query", 10_000)
+    client = PagedFakeClient(category_html)
+    now = datetime.now(UTC)
+    # spread end dates over the next 30 days so only a few auctions end "soon"
+    arts = sorted((a for a in client.page.articles if not a.is_promo), key=lambda a: a.id)  # promos are pinned, keep the order simple
+    n = len(arts)
+    arts = [a.model_copy(update={"end_date": now + timedelta(hours=1 + i * 12), "start_date": now - timedelta(days=10 + i)}) for i, a in enumerate(arts)]
+    client.page = client.page.model_copy(update={"articles": arts})
+    crawler = Crawler(client=client, progress=lambda m: None)
+
+    # a refresh on a never-crawled category falls back to a full crawl
+    run1 = crawler.refresh_category("agrar-forst-bauen-79574")
+    with get_session() as s:
+        assert s.get(ScrapeRun, run1).kind == "full"
+        assert s.scalar(select(func.count()).select_from(Listing)) == n
+    full_calls = client.calls
+
+    # now: one brand-new listing, and a bid on the auction that ends first
+    soon = next(a for a in arts if a.has_auction)
+    bumped = soon.model_copy(update={"bid_price": (soon.bid_price or 0) + 5, "bids_count": soon.bids_count + 1})
+    newcomer = arts[-1].model_copy(update={"id": "new-1", "start_date": now + timedelta(minutes=5), "end_date": now + timedelta(days=7)})
+    # also a change deep in the tail that a refresh must NOT pick up (it ends in 29 days)
+    late = arts[-2].model_copy(update={"bid_price": 999.0, "bids_count": 42})
+    others = [a for a in arts if a.id not in (soon.id, late.id)]
+    client.page = client.page.model_copy(update={"articles": [bumped, newcomer, late] + others})
+
+    client.calls = 0
+    run2 = crawler.refresh_category("agrar-forst-bauen-79574", horizon=2 * 3600)
+    with get_session() as s:
+        run = s.get(ScrapeRun, run2)
+        assert run.kind == "refresh" and run.status == "done"
+        assert run.items_new == 1 and run.items_changed == 1 and run.items_closed == 0
+        assert s.get(Listing, "new-1") is not None
+        assert s.get(Listing, soon.id).bids_count == soon.bids_count + 1
+        assert s.get(Listing, late.id).bids_count != 42  # out of the horizon: untouched
+        assert s.scalar(select(func.count()).select_from(PriceObservation)) == n + 2
+        # a refresh never closes anything as gone
+        assert s.scalar(select(func.count()).where(Listing.status != "active").select_from(Listing)) == 0
+    assert client.calls < full_calls / 2  # page 1 newest + a page or two of close_to_end
+    assert client.calls <= 4
+
+
+def test_refresh_marks_expired_listings_ended_without_requests(tmp_db, category_html):
+    from data_dog.db import Listing, ScrapeRun, get_session
+
+    client, _ = _crawl(category_html)
+    victim = next(a for a in client.page.articles if not a.is_promo)  # promos may sit outside the subtree
+    expired = victim.model_copy(update={"end_date": datetime.now(UTC) - timedelta(minutes=1)})
+    client.page = client.page.model_copy(update={"articles": [expired] + [a for a in client.page.articles if a.id != victim.id]})
+    run_id = Crawler(client=client, progress=lambda m: None).refresh_category("agrar-forst-bauen-79574")
+    with get_session() as s:
+        assert s.get(Listing, victim.id).status == "ended"
+        assert s.get(ScrapeRun, run_id).items_closed == 1
+
+
+def test_api_can_queue_a_refresh(tmp_db, category_html, monkeypatch):
+    import importlib
+
+    from data_dog.api import create_app
+
+    app_module = importlib.import_module("data_dog.api.app")
+
+    queued = []
+    monkeypatch.setattr(app_module, "_run_crawl", lambda slug, mode="full": queued.append((slug, mode)))  # no network
+    api = TestClient(create_app())
+    r = api.post("/scrape/agrar-forst-bauen-79574", params={"mode": "refresh"})
+    assert r.status_code == 202 and r.json()["mode"] == "refresh"
+    assert queued == [("agrar-forst-bauen-79574", "refresh")]
+    assert api.post("/scrape/x", params={"mode": "bogus"}).status_code == 422
+
+
+def test_outcomes_are_derived_when_listings_close(tmp_db, category_html):
+    from data_dog.db import Listing, get_session
+
+    client, _ = _crawl(category_html)
+    arts = [a for a in client.page.articles if not a.is_promo]
+    past, future = datetime.now(UTC) - timedelta(minutes=1), datetime.now(UTC) + timedelta(days=30)
+    # four listings, one per outcome path; the rest of the page stays as it is
+    won = arts[0].model_copy(update={"has_auction": True, "has_buy_now": False, "bid_price": 120.0, "bids_count": 3, "end_date": past})
+    dead = arts[1].model_copy(update={"has_auction": True, "has_buy_now": False, "bid_price": 5.0, "bids_count": 0, "end_date": past})
+    bought = arts[2].model_copy(update={"has_auction": False, "has_buy_now": True, "buy_now_price": 750.0, "end_date": future})
+    pulled = arts[3].model_copy(update={"has_auction": True, "has_buy_now": False, "bid_price": 1.0, "bids_count": 0, "end_date": future})
+    rest = [a for a in client.page.articles if a.id not in {x.id for x in arts[:4]}]
+    crawl = lambda: Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
+    client.page = client.page.model_copy(update={"articles": [won, dead, bought, pulled] + rest})
+    crawl()
+    with get_session() as s:
+        assert all(s.get(Listing, a.id).outcome is None for a in (bought, pulled))  # still active
+        assert s.get(Listing, won.id).outcome == "sold"  # past its end date: closed by the expired sweep at once
+    # they all vanish; two misses in a row make the not-yet-due ones gone
+    client.page = client.page.model_copy(update={"articles": rest})
+    crawl()
+    crawl()
+    with get_session() as s:
+        w, d, b, p = (s.get(Listing, a.id) for a in (won, dead, bought, pulled))
+        assert (w.status, w.outcome, w.final_price) == ("ended", "sold", 120.0)
+        assert w.outcome_at == w.end_date
+        assert (d.status, d.outcome, d.final_price) == ("ended", "unsold", None)
+        assert (b.status, b.outcome, b.final_price) == ("gone", "sold", 750.0)
+        assert b.outcome_at == b.last_seen_at
+        assert (p.status, p.outcome, p.final_price) == ("gone", "withdrawn", None)
+    # a listing seen again loses its outcome
+    client.page = client.page.model_copy(update={"articles": [bought] + rest})
+    crawl()
+    with get_session() as s:
+        b = s.get(Listing, bought.id)
+        assert b.status == "active" and b.outcome is None and b.final_price is None and b.outcome_at is None
+
+
+def test_closing_pass_fetches_only_expensive_listings_ending_soon(tmp_db, category_html, monkeypatch):
+    from data_dog import config
+    from data_dog.db import Listing, ScrapeRun, get_session
+
+    monkeypatch.setattr(config.settings, "max_items_per_query", 10_000)
+    client = PagedFakeClient(category_html)
+    now = datetime.now(UTC)
+    arts = sorted((a for a in client.page.articles if not a.is_promo), key=lambda a: a.id)
+    # alternate cheap / expensive, end dates spread 20 minutes apart starting in 5 minutes
+    arts = [
+        a.model_copy(update={
+            "has_auction": True, "has_buy_now": False, "bid_price": 50.0 if i % 2 else 900.0, "bids_count": 1,
+            "end_date": now + timedelta(minutes=5 + 20 * i), "start_date": now - timedelta(days=10),
+        })
+        for i, a in enumerate(arts)
+    ]
+    client.page = client.page.model_copy(update={"articles": arts})
+    crawler = Crawler(client=client, progress=lambda m: None)
+    crawler.crawl_category("agrar-forst-bauen-79574")
+    # a late bid on the expensive auction that ends first, and on a cheap one
+    expensive, cheap = arts[0], arts[1]
+    client.page = client.page.model_copy(update={"articles": [
+        expensive.model_copy(update={"bid_price": 1250.0, "bids_count": 7}),
+        cheap.model_copy(update={"bid_price": 60.0, "bids_count": 2}),
+    ] + arts[2:]})
+    client.calls = 0
+    run_id = crawler.closing_pass("agrar-forst-bauen-79574", horizon=3600, floor=500)
+    with get_session() as s:
+        run = s.get(ScrapeRun, run_id)
+        assert run.kind == "closing" and run.status == "done" and run.items_changed == 1
+        assert s.get(Listing, expensive.id).bid_price == 1250.0
+        assert s.get(Listing, cheap.id).bid_price == 50.0  # below the floor: not fetched
+        # PagedFakeClient pages by 10: the expensive listings ending within the hour fit on page 1
+        assert run.pages_fetched == 1 and run.items_seen <= 10
+        assert all(l.status == "active" for l in s.query(Listing).all())
+    assert client.calls == 1
+    assert client.last_params == {"sort": "close_to_end", "range_filters.price.min": "500"}

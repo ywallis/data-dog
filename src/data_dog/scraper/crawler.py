@@ -17,20 +17,44 @@ Algorithm for one category:
    or when the bid / buy-now price or bid count changed.
 5. Close out listings of the subtree that were not seen in this run: ``ended`` if their end date
    has passed, otherwise ``gone`` (sold via buy-now or withdrawn).
+
+A full pass costs one request per 60 listings, and on a stable category almost all of them bring
+nothing back (43'000 watches: 742 requests for ~50 new and ~130 changed listings). Between full
+passes ``refresh_category`` fetches only what can have changed:
+
+* new listings: ``sort=newest`` pages until a page holds nothing that started after the previous
+  run began (promoted listings are pinned to the top and ignored for that decision);
+* price changes: bids land in the last hours of an auction, so ``sort=close_to_end`` with
+  ``offer_type=auction`` until the page reaches listings ending after ``refresh_horizon``;
+* ``ended``: needs no request at all, the end date is known.
+
+Only ``gone`` (bought now or withdrawn early) still needs a full pass, so run one daily.
+
+Outcomes. ricardo's article pages sit behind a Cloudflare managed challenge (captcha) that the
+category pages do not have, so what a listing finally sold for can only be derived from the last
+search-result observation before it closed: an ended auction with bids counts as ``sold`` at the
+last bid seen, one without bids as ``unsold``; a listing with a buy-now option that vanishes
+early counts as ``sold`` at the buy-now price, an auction without one as ``withdrawn``. Late bids
+are invisible unless the listing was observed shortly before its end, which is what
+``closing_pass`` is for: ``sort=close_to_end`` over every offer type, restricted to
+``range_filters.price.min=outcome_price_floor``, until the page reaches listings ending after
+``closing_horizon``. Above 500 CHF that is about one page per category, so it can run every few
+minutes; below the floor the hourly refresh observation is all there is.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, case, select, update
 from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..db import Category, Listing, PriceObservation, ScrapeRun, get_session
 from ..ricardo import Article, CategoryNode, RicardoClient, SrpPage
+from ..ricardo.client import RateLimitedError  # noqa: F401  (re-exported for callers of crawl/refresh)
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +72,32 @@ def _naive_utc(dt: datetime | None) -> datetime | None:
 
 def utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _fmt_price(x: float) -> str:
+    return f"{x:.2f}".rstrip("0").rstrip(".")
+
+
+def _ended_values() -> dict:
+    """Column values for a listing that reached its end date without being seen again."""
+    sold = and_(Listing.has_auction.is_(True), Listing.bids_count > 0)
+    return {
+        "status": "ended",
+        "outcome": case((sold, "sold"), else_="unsold"),
+        "final_price": case((sold, Listing.bid_price), else_=None),
+        "outcome_at": Listing.end_date,
+    }
+
+
+def _gone_values() -> dict:
+    """Column values for a listing that vanished before its end date."""
+    bought = Listing.has_buy_now.is_(True)
+    return {
+        "status": "gone",
+        "outcome": case((bought, "sold"), else_="withdrawn"),
+        "final_price": case((bought, Listing.buy_now_price), else_=None),
+        "outcome_at": Listing.last_seen_at,
+    }
 
 
 class Crawler:
@@ -148,6 +198,9 @@ class Crawler:
         row.last_seen_at = now
         row.status = "active"
         row.missed_runs = 0
+        row.outcome = None
+        row.final_price = None
+        row.outcome_at = None
         row.is_promo = a.is_promo
         row.image = a.image
         if changed:
@@ -200,8 +253,7 @@ class Crawler:
     # -- slicing -----------------------------------------------------------------------------
     @staticmethod
     def _price_params(lo: float, hi: float) -> dict[str, str]:
-        fmt = lambda x: f"{x:.2f}".rstrip("0").rstrip(".")
-        return {"range_filters.price.min": fmt(lo), "range_filters.price.max": fmt(hi)}
+        return {"range_filters.price.min": _fmt_price(lo), "range_filters.price.max": _fmt_price(hi)}
 
     def _crawl_slices(self, slug: str, run_id: int, lo: float, hi: float, extra: dict[str, str], depth: int = 0) -> None:
         """Crawl listings of ``slug`` priced in [lo, hi], splitting the range until each query is
@@ -242,6 +294,15 @@ class Crawler:
             ids.update(frontier)
         return ids
 
+    @staticmethod
+    def close_expired(session: Session, category_ids: set[int] | None = None) -> int:
+        """Mark active listings whose end date has passed as ``ended``. Costs no request, so it
+        runs on every full crawl and refresh; ``category_ids`` restricts it to a subtree."""
+        stmt = update(Listing).where(Listing.status == "active", Listing.end_date.is_not(None), Listing.end_date <= utcnow())
+        if category_ids is not None:
+            stmt = stmt.where(Listing.category_id.in_(category_ids))
+        return session.execute(stmt.values(**_ended_values())).rowcount or 0
+
     def _close_missing(self, session: Session, run: ScrapeRun, category_ids: set[int]) -> None:
         """Called after a complete crawl. Listings of the subtree that the crawl did not see are
         ``ended`` if their end date has passed; otherwise their miss counter grows and they become
@@ -249,18 +310,26 @@ class Crawler:
         now = utcnow()
         base = (Listing.category_id.in_(category_ids), Listing.status == "active", Listing.last_seen_at < run.started_at)
         ended = session.execute(
-            update(Listing).where(*base, Listing.end_date.is_not(None), Listing.end_date <= now).values(status="ended")
+            update(Listing).where(*base, Listing.end_date.is_not(None), Listing.end_date <= now).values(**_ended_values())
         ).rowcount
         session.execute(update(Listing).where(*base).values(missed_runs=Listing.missed_runs + 1))
         gone = session.execute(
-            update(Listing).where(*base, Listing.missed_runs >= settings.gone_after_misses).values(status="gone")
+            update(Listing).where(*base, Listing.missed_runs >= settings.gone_after_misses).values(**_gone_values())
         ).rowcount
         run.items_closed += (ended or 0) + (gone or 0)
+
+    def last_completed_run(self, session: Session, category_id: int) -> ScrapeRun | None:
+        """Latest ``done`` run (full or refresh) of a category; None if it was never crawled."""
+        return session.scalars(
+            select(ScrapeRun)
+            .where(ScrapeRun.category_id == category_id, ScrapeRun.status == "done")
+            .order_by(ScrapeRun.started_at.desc())
+        ).first()
 
     def find_resumable_run(self, slug: str) -> ScrapeRun | None:
         with get_session() as session:
             return session.scalars(
-                select(ScrapeRun).where(ScrapeRun.slug == slug, ScrapeRun.status == "failed").order_by(ScrapeRun.id.desc())
+                select(ScrapeRun).where(ScrapeRun.slug == slug, ScrapeRun.status == "failed", ScrapeRun.kind == "full").order_by(ScrapeRun.id.desc())
             ).first()
 
     def crawl_category(self, slug: str, resume: bool = False, **params: str) -> int:
@@ -314,7 +383,9 @@ class Crawler:
                 run = session.get(ScrapeRun, run_id)
                 filtered = any(k not in ("sort",) for k in params)
                 if cid is not None and not filtered:  # only a complete, unfiltered crawl can prove absence
-                    self._close_missing(session, run, self._subtree_ids(session, cid))
+                    subtree = self._subtree_ids(session, cid)
+                    self.close_expired(session, subtree)
+                    self._close_missing(session, run, subtree)
                     cat = session.get(Category, cid)
                     if cat:
                         cat.last_scraped_at = utcnow()
@@ -323,6 +394,131 @@ class Crawler:
                 self.progress(
                     f"{slug}: done. pages={run.pages_fetched} seen={run.items_seen} new={run.items_new} "
                     f"changed={run.items_changed} closed={run.items_closed}"
+                )
+        except Exception as e:
+            with get_session() as session:
+                run = session.get(ScrapeRun, run_id)
+                run.status = "failed"
+                run.error = f"{type(e).__name__}: {e}"
+                run.finished_at = utcnow()
+            raise
+        return run_id
+
+    # -- incremental refresh -------------------------------------------------------------------
+    def _walk(self, slug: str, run_id: int, label: str, stop: Callable[[SrpPage], bool], first: SrpPage | None = None, **params: str) -> None:
+        """Page through ``slug`` with ``params`` and upsert, until ``stop(page)`` says the rest of
+        the order cannot contain anything we want, the page is empty, or ``refresh_max_pages``."""
+        n = 1
+        page = first if first is not None else self.client.fetch_category_page(slug, 1, **params)
+        while True:
+            now = utcnow()
+            with get_session() as session:
+                run = session.get(ScrapeRun, run_id)
+                assert run is not None
+                run.pages_fetched += 1
+                self._register_leaf_categories(session, page.articles, page.category_id)
+                for a in page.articles:
+                    self._upsert_article(session, a, run, now)
+            self.progress(f"{slug}{label}: page {n} ({len(page.articles)} items)")
+            if not page.articles or stop(page) or n >= settings.refresh_max_pages:
+                return
+            n += 1
+            page = self.client.fetch_category_page(slug, n, **params)
+
+    def refresh_category(self, slug: str, since: datetime | None = None, horizon: float | None = None) -> int:
+        """Fetch only what can have changed since the previous run of ``slug``: listings that
+        started after it (``sort=newest``) and auctions ending within ``horizon`` seconds
+        (``sort=close_to_end``). Also flags expired listings ``ended``. Never flags ``gone``:
+        that needs a full ``crawl_category``, which is also what runs when the category has no
+        completed run yet. Returns the scrape run id."""
+        horizon = settings.refresh_horizon if horizon is None else horizon
+        first = self.client.fetch_category_page(slug, 1, sort="newest")
+        cid = first.category_id
+        with get_session() as session:
+            prev = self.last_completed_run(session, cid) if cid is not None else None
+        if since is None and prev is None:
+            self.progress(f"{slug}: never crawled, doing a full crawl instead of a refresh")
+            return self.crawl_category(slug)
+        since = _naive_utc(since) if since is not None else prev.started_at
+        # a listing that started while the previous run was already past page 1 was missed by it,
+        # so "new" means started after that run *began*, minus a little clock slack
+        cutoff = since - timedelta(minutes=1)
+        with get_session() as session:
+            run = ScrapeRun(slug=slug, started_at=utcnow(), kind="refresh", category_id=cid, reported_total=first.total_articles_count)
+            session.add(run)
+            session.flush()
+            run_id = run.id
+            self.upsert_categories(session, first.breadcrumbs + first.children, children_known_for=cid)
+            self.refresh_counts(session, first)
+        try:
+            self.progress(f"{slug}: refresh, {first.total_articles_count} items reported, new since {since:%Y-%m-%d %H:%M}, ending within {horizon / 3600:.1f}h")
+
+            def no_new_left(page: SrpPage) -> bool:
+                starts = [_naive_utc(a.start_date) for a in page.articles if not a.is_promo and a.start_date]
+                return bool(starts) and max(starts) < cutoff
+
+            self._walk(slug, run_id, " [new]", no_new_left, first=first, sort="newest")
+
+            edge = utcnow() + timedelta(seconds=horizon)
+
+            def beyond_horizon(page: SrpPage) -> bool:
+                ends = [_naive_utc(a.end_date) for a in page.articles if not a.is_promo and a.end_date]
+                return bool(ends) and max(ends) > edge
+
+            self._walk(slug, run_id, " [ending]", beyond_horizon, sort="close_to_end", offer_type="auction")
+
+            with get_session() as session:
+                run = session.get(ScrapeRun, run_id)
+                if cid is not None:
+                    run.items_closed = self.close_expired(session, self._subtree_ids(session, cid))
+                run.status = "done"
+                run.finished_at = utcnow()
+                self.progress(
+                    f"{slug}: refresh done. pages={run.pages_fetched} seen={run.items_seen} new={run.items_new} "
+                    f"changed={run.items_changed} ended={run.items_closed}"
+                )
+        except Exception as e:
+            with get_session() as session:
+                run = session.get(ScrapeRun, run_id)
+                run.status = "failed"
+                run.error = f"{type(e).__name__}: {e}"
+                run.finished_at = utcnow()
+            raise
+        return run_id
+
+    # -- closing pass ----------------------------------------------------------------------------
+    def closing_pass(self, slug: str, horizon: float | None = None, floor: float | None = None) -> int:
+        """Re-fetch listings of any offer type priced at or above ``floor`` CHF that end within
+        ``horizon`` seconds, so their outcome is derived from an observation minutes old rather
+        than from the last hourly refresh. Also flags expired listings ``ended``. Never flags
+        ``gone``. Returns the scrape run id."""
+        horizon = settings.closing_horizon if horizon is None else horizon
+        floor = settings.outcome_price_floor if floor is None else floor
+        params = {"sort": "close_to_end", "range_filters.price.min": _fmt_price(floor)}
+        first = self.client.fetch_category_page(slug, 1, **params)
+        cid = first.category_id
+        with get_session() as session:
+            run = ScrapeRun(slug=slug, started_at=utcnow(), kind="closing", category_id=cid, reported_total=first.total_articles_count)
+            session.add(run)
+            session.flush()
+            run_id = run.id
+        try:
+            edge = utcnow() + timedelta(seconds=horizon)
+
+            def beyond_horizon(page: SrpPage) -> bool:
+                ends = [_naive_utc(a.end_date) for a in page.articles if not a.is_promo and a.end_date]
+                return bool(ends) and max(ends) > edge
+
+            self._walk(slug, run_id, f" [closing >={params['range_filters.price.min']} CHF]", beyond_horizon, first=first, **params)
+            with get_session() as session:
+                run = session.get(ScrapeRun, run_id)
+                if cid is not None:
+                    run.items_closed = self.close_expired(session, self._subtree_ids(session, cid))
+                run.status = "done"
+                run.finished_at = utcnow()
+                self.progress(
+                    f"{slug}: closing pass done. pages={run.pages_fetched} seen={run.items_seen} "
+                    f"changed={run.items_changed} ended={run.items_closed}"
                 )
         except Exception as e:
             with get_session() as session:

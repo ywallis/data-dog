@@ -1,3 +1,3 @@
-from .crawler import Crawler
+from .crawler import Crawler, utcnow
 
-__all__ = ["Crawler"]
+__all__ = ["Crawler", "utcnow"]
