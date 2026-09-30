@@ -185,6 +185,8 @@ class Crawler:
                 run.items_changed += 1
         row.title = a.title
         row.category_id = a.category_id
+        if not a.is_promo and run.category_id is not None:
+            row.source_category_id = run.category_id
         row.seller_id = a.seller_id
         row.condition = a.condition_key
         row.has_auction = a.has_auction
@@ -297,18 +299,19 @@ class Crawler:
     @staticmethod
     def close_expired(session: Session, category_ids: set[int] | None = None) -> int:
         """Mark active listings whose end date has passed as ``ended``. Costs no request, so it
-        runs on every full crawl and refresh; ``category_ids`` restricts it to a subtree."""
+        runs on every full crawl and refresh; ``category_ids`` restricts it to a subtree and to
+        listings that a search of the subtree returned."""
         stmt = update(Listing).where(Listing.status == "active", Listing.end_date.is_not(None), Listing.end_date <= utcnow())
         if category_ids is not None:
-            stmt = stmt.where(Listing.category_id.in_(category_ids))
+            stmt = stmt.where(Listing.in_categories(category_ids))
         return session.execute(stmt.values(**_ended_values())).rowcount or 0
 
     def _close_missing(self, session: Session, run: ScrapeRun, category_ids: set[int]) -> None:
-        """Called after a complete crawl. Listings of the subtree that the crawl did not see are
-        ``ended`` if their end date has passed; otherwise their miss counter grows and they become
-        ``gone`` once it reaches ``gone_after_misses``."""
+        """Called after a complete crawl. Listings of the subtree, or returned by an earlier search
+        of it, that the crawl did not see are ``ended`` if their end date has passed; otherwise
+        their miss counter grows and they become ``gone`` once it reaches ``gone_after_misses``."""
         now = utcnow()
-        base = (Listing.category_id.in_(category_ids), Listing.status == "active", Listing.last_seen_at < run.started_at)
+        base = (Listing.in_categories(category_ids), Listing.status == "active", Listing.last_seen_at < run.started_at)
         ended = session.execute(
             update(Listing).where(*base, Listing.end_date.is_not(None), Listing.end_date <= now).values(**_ended_values())
         ).rowcount

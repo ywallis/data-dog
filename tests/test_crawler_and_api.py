@@ -401,3 +401,29 @@ def test_closing_pass_fetches_only_expensive_listings_ending_soon(tmp_db, catego
     assert client.last_params == {"sort": "close_to_end", "range_filters.price.min": "1000"}
     body = TestClient(create_app()).get(f"/categories/{cat_id}").json()
     assert body["outcome_price_floor"] == 1000.0
+
+
+def test_listing_filed_outside_the_tree_is_closed_by_its_search(tmp_db, category_html):
+    """Ricardo returns listings filed under categories outside the searched tree (the sitemap
+    knows them, without a parent). Close-out and subtree queries go by the search as well."""
+    from data_dog.api import create_app
+    from data_dog.db import Category, Listing, get_session
+
+    with get_session() as s:
+        s.add(Category(id=99999, slug="alle-muenzen-99999"))  # registered from the sitemap, no parent
+    client = FakeClient(category_html)
+    victim = next(a for a in client.page.articles if not a.is_promo)
+    client.page = client.page.model_copy(update={"articles": [victim.model_copy(update={"category_id": 99999})]
+                                                  + [a for a in client.page.articles if a.id != victim.id]})
+    crawler = Crawler(client=client, progress=lambda m: None)
+    crawler.crawl_category("agrar-forst-bauen-79574")
+    with get_session() as s:
+        row = s.get(Listing, victim.id)
+        assert row.category_id == 99999 and row.source_category_id == client.page.category_id
+        row.end_date = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)
+    body = TestClient(create_app()).get("/listings", params={"category_id": client.page.category_id, "limit": 200}).json()
+    assert victim.id in {i["id"] for i in body["items"]}
+    client.page = client.page.model_copy(update={"articles": [a for a in client.page.articles if a.id != victim.id]})
+    crawler.refresh_category("agrar-forst-bauen-79574")
+    with get_session() as s:
+        assert s.get(Listing, victim.id).status == "ended"

@@ -237,10 +237,8 @@ def create_app() -> FastAPI:
         status: Literal["active", "ended", "gone", "any"] = "active",
     ):
         with get_session() as s:
-            ids = _subtree_ids(s, category_id) if include_subcategories else {category_id}
-            stmt = select(Listing.has_auction, Listing.has_buy_now, Listing.bid_price, Listing.buy_now_price, Listing.current_price).where(
-                Listing.category_id.in_(ids)
-            )
+            scope = Listing.in_categories(_subtree_ids(s, category_id)) if include_subcategories else Listing.category_id == category_id
+            stmt = select(Listing.has_auction, Listing.has_buy_now, Listing.bid_price, Listing.buy_now_price, Listing.current_price).where(scope)
             if status != "any":
                 stmt = stmt.where(Listing.status == status)
             rows = s.execute(stmt).all()
@@ -280,8 +278,8 @@ def create_app() -> FastAPI:
         with get_session() as s:
             stmt = select(Listing)
             if category_id is not None:
-                ids = _subtree_ids(s, category_id) if include_subcategories else {category_id}
-                stmt = stmt.where(Listing.category_id.in_(ids))
+                scope = Listing.in_categories(_subtree_ids(s, category_id)) if include_subcategories else Listing.category_id == category_id
+                stmt = stmt.where(scope)
             if status == "closed":
                 stmt = stmt.where(Listing.status.in_(("ended", "gone")))
             elif status != "any":

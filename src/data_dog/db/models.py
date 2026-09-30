@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, or_
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -42,6 +42,10 @@ class Listing(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True)  # ricardo article id
     title: Mapped[str] = mapped_column(Text)
     category_id: Mapped[int] = mapped_column(Integer, index=True)
+    # root category of the watched search that last returned this listing (promoted placements
+    # excepted). Ricardo files many listings under categories outside the searched tree, e.g. the
+    # edelmetall-muenzen search returns mostly alle-muenzen listings, so close-out goes by this too.
+    source_category_id: Mapped[int | None] = mapped_column(Integer, index=True)
     seller_id: Mapped[str | None] = mapped_column(String)
     condition: Mapped[str | None] = mapped_column(String)
     has_auction: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -77,6 +81,11 @@ class Listing(Base):
     image: Mapped[str | None] = mapped_column(Text)
 
     observations: Mapped[list["PriceObservation"]] = relationship(back_populates="listing", cascade="all, delete-orphan")
+
+    @classmethod
+    def in_categories(cls, category_ids: set[int]):
+        """Listings filed under one of ``category_ids`` or returned by a search of one of them."""
+        return or_(cls.category_id.in_(category_ids), cls.source_category_id.in_(category_ids))
 
     @property
     def url(self) -> str:

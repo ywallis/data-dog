@@ -48,6 +48,19 @@ def init_db(db_path: Path | str | None = None) -> None:
     _migrate(engine)
 
 
+# statements that run once, right after _migrate adds the column they belong to
+_BACKFILL = {
+    ("listings", "source_category_id"): [
+        # the crawled root of the latest run that observed each listing
+        """UPDATE listings SET source_category_id = (
+             SELECT r.category_id FROM price_observations o JOIN scrape_runs r ON r.id = o.run_id
+             WHERE o.listing_id = listings.id AND r.category_id IS NOT NULL
+             ORDER BY o.observed_at DESC LIMIT 1)""",
+        "CREATE INDEX IF NOT EXISTS ix_listings_source_category_id ON listings (source_category_id)",
+    ],
+}
+
+
 def _migrate(engine) -> None:
     """Add columns that appeared after a database was created (create_all never alters tables)."""
     from sqlalchemy import inspect, text
@@ -66,6 +79,8 @@ def _migrate(engine) -> None:
                 ddl += f" DEFAULT {default}"
             with engine.begin() as conn:
                 conn.execute(text(ddl))
+                for stmt in _BACKFILL.get((table.name, col.name), []):
+                    conn.execute(text(stmt))
 
 
 @contextmanager

@@ -175,6 +175,10 @@ into an empty Postgres database once.
 * `price_observations`: append-only; a row on first sight and whenever bid, buy-now price or
   bid count changes. Re-crawls of unchanged listings add nothing.
 * `categories`: tree + ricardo's counts, filled from the sitemaps and lazily from breadcrumbs.
+  Ricardo files many listings under categories outside the searched tree (the
+  `edelmetall-muenzen-41261` search returns mostly `alle-muenzen-82303` listings), so each listing
+  also keeps `source_category_id`, the watched category whose search returned it. Close-out and
+  `category_id` subtree queries match either.
 * `scrape_runs`: one row per crawl with counters, errors and `kind` (`full`, `refresh` or `closing`).
 
 ## Layout
