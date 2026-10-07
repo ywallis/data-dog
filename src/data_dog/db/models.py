@@ -5,6 +5,7 @@
 * ``price_observations``  append-only history; a row is written when a listing is first seen and
                           whenever its bid / buy-now price or bid count changes.
 * ``scrape_runs``         one row per crawl of a category, for monitoring and staleness checks.
+* ``api_requests``        one row per HTTP request the API served, for the dashboard's traffic view.
 """
 
 from __future__ import annotations
@@ -117,6 +118,9 @@ class ScrapeRun(Base):
     slug: Mapped[str] = mapped_column(String)
     started_at: Mapped[datetime] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # heartbeat: set on every stored page. A running row whose process died keeps status
+    # "running" forever; a stale updated_at is how the dashboard tells the two apart.
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
     status: Mapped[str] = mapped_column(String, default="running")  # running | done | failed
     # full: every listing of the subtree was fetched (may close missing ones)
     # refresh: only new and soon-ending listings were fetched (never flags gone)
@@ -129,3 +133,22 @@ class ScrapeRun(Base):
     items_closed: Mapped[int] = mapped_column(Integer, default=0)
     reported_total: Mapped[int | None] = mapped_column(Integer)
     error: Mapped[str | None] = mapped_column(Text)
+
+
+class ApiRequest(Base):
+    """One HTTP request served by the API. The dashboard's own calls are not recorded."""
+
+    __tablename__ = "api_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    method: Mapped[str] = mapped_column(String)
+    # route template (``/listings/{listing_id}``) so requests group per endpoint; the raw path
+    # for requests no route matched (404s)
+    route: Mapped[str] = mapped_column(String, index=True)
+    path: Mapped[str] = mapped_column(Text)
+    query: Mapped[str | None] = mapped_column(Text)
+    status_code: Mapped[int] = mapped_column(Integer)
+    duration_ms: Mapped[float] = mapped_column(Float)
+    client: Mapped[str | None] = mapped_column(String)
+    user_agent: Mapped[str | None] = mapped_column(Text)

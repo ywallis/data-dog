@@ -9,7 +9,7 @@ HTTP API that other agents can query.
 uv sync
 uv run data-dog sync-categories                  # ~1700 categories + ricardo's item counts (2 requests)
 uv run data-dog scrape agrar-forst-bauen-79574   # crawl one category incl. sub-categories (~8 min for 28k items)
-uv run data-dog serve                            # API on http://127.0.0.1:8000, docs at /docs
+uv run data-dog serve                            # API on http://127.0.0.1:8000, docs at /docs, control plane at /dashboard
 uv run data-dog refresh agrar-forst-bauen-79574  # only new + soon-ending listings (a handful of requests)
 uv run data-dog closing agrar-forst-bauen-79574  # listings >= 500 CHF ending within 15 min (one request)
 uv run data-dog set-floor agrar-forst-bauen-79574 200   # closing pass floor for this category (leave out the price to reset)
@@ -30,8 +30,20 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 | `GET /categories` | search categories (`q`, `parent_id`, `scraped_only`) |
 | `GET /categories/{id}/stats` | count / min / max / mean / median of current prices, split auction vs buy-now |
 | `POST /scrape/{slug}` | queue a crawl (one runs at a time); `mode=refresh` for the cheap incremental pass, `mode=closing` for the final-price pass |
-| `GET /runs`, `GET /runs/{id}` | crawl history and status |
+| `GET /scrape/queue` | crawls queued through `POST /scrape` in this API process and their state |
+| `GET /runs`, `GET /runs/{id}` | crawl history and status, filter by `status` and `kind`; `stale` marks a running row whose process most likely died |
+| `GET /requests`, `GET /requests/stats` | the API's own request log: latest requests, and counts, errors and latency per time bucket, endpoint and client |
 | `GET /health` | row counts and last run time |
+
+`/dashboard` is a page for people on top of these endpoints: running, stale and queued crawls, a
+form to start one, recent runs, and the API traffic. Its own calls send `X-Data-Dog-Client:
+dashboard` and are left out of the request log, as are the docs pages. Rows older than
+`DATADOG_REQUEST_LOG_DAYS` (30) are deleted, and 0 turns the log off. A crawl stores a heartbeat
+(`scrape_runs.updated_at`) with every page, so a run that has stored nothing for
+`DATADOG_STALE_RUN_AFTER` seconds (20 minutes) shows as stale instead of running forever.
+`POST /scrape` serialises crawls inside one API process only: a crawl started from the dashboard
+while `data-dog watch` runs elsewhere hits ricardo from the same IP in parallel, so the page asks
+first.
 
 `current_price` is the running bid for auctions and the fixed price otherwise. All prices are CHF.
 
@@ -180,6 +192,7 @@ into an empty Postgres database once.
   also keeps `source_category_id`, the watched category whose search returned it. Close-out and
   `category_id` subtree queries match either.
 * `scrape_runs`: one row per crawl with counters, errors and `kind` (`full`, `refresh` or `closing`).
+* `api_requests`: one row per request the API served (route template, status, duration, client).
 
 ## Layout
 
@@ -190,6 +203,7 @@ src/data_dog/
   db/                SQLAlchemy models + session
   scraper/crawler.py category crawl, subtree split, upserts, close-out of missing listings
   api/app.py         FastAPI
+  api/dashboard.html control plane page, served at /dashboard (plain HTML + JS, no build step)
   cli.py             data-dog sync-categories | discover | scrape | refresh | closing | watch | serve
 tests/               parser tests on a real page fixture, crawler + API tests with a fake client
 ```

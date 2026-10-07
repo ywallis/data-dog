@@ -68,6 +68,13 @@ class Settings(BaseSettings):
     # Article pages need a Cloudflare Turnstile solve in a real Chrome (see ricardo/clearance.py);
     # give up when no cf_clearance cookie shows up within this many seconds.
     clearance_timeout: float = 60.0
+    # The API records every request it serves (api_requests) for the dashboard; rows older than
+    # this many days are deleted. 0 turns the request log off.
+    request_log_days: int = 30
+    # A running scrape run without a stored page for this many seconds is shown as stale: its
+    # process most likely died. Retries inside one request can wait up to max_retries x
+    # max_retry_after, so this stays well above that.
+    stale_run_after: float = 20 * 60
 
 
 settings = Settings()

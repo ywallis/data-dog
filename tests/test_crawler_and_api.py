@@ -306,7 +306,7 @@ def test_api_can_queue_a_refresh(tmp_db, category_html, monkeypatch):
     app_module = importlib.import_module("data_dog.api.app")
 
     queued = []
-    monkeypatch.setattr(app_module, "_run_crawl", lambda slug, mode="full": queued.append((slug, mode)))  # no network
+    monkeypatch.setattr(app_module, "_run_crawl", lambda job: queued.append((job.slug, job.mode)))  # no network
     api = TestClient(create_app())
     r = api.post("/scrape/agrar-forst-bauen-79574", params={"mode": "refresh"})
     assert r.status_code == 202 and r.json()["mode"] == "refresh"
