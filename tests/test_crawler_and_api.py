@@ -432,3 +432,212 @@ def test_listing_filed_outside_the_tree_is_closed_by_its_search(tmp_db, category
     crawler.refresh_category("agrar-forst-bauen-79574")
     with get_session() as s:
         assert s.get(Listing, victim.id).status == "ended"
+
+
+def test_store_article_detail_updates_only_existing_listing(tmp_db, article_html):
+    from data_dog.db import Listing, get_session
+    from data_dog.ricardo import parse_article_html
+    from data_dog.scraper.crawler import utcnow
+
+    detail = parse_article_html(article_html)
+    crawler = Crawler(client=object(), progress=lambda m: None)  # no network in this test
+    with get_session() as s:
+        assert crawler.store_article_detail(s, detail) is False  # never crawled: no row to update
+        s.add(Listing(id=detail.id, title="t", category_id=1, first_seen_at=utcnow(), last_seen_at=utcnow()))
+    with get_session() as s:
+        assert crawler.set_enrich_state(s, detail.id, "queued") is True
+    with get_session() as s:
+        assert crawler.store_article_detail(s, detail) is True
+    with get_session() as s:
+        row = s.get(Listing, detail.id)
+        assert row.description_html and "Jaeger-LeCoultre" in row.description_html
+        assert len(row.images) == 5 and row.images[0]["url"].startswith("https://")
+        assert any(a["key"] == "watch_brand" for a in row.attributes)
+        assert row.enrich_state == "done" and row.enriched_at is not None and row.enrich_error is None
+
+
+def test_enrich_endpoint_queues_solve_and_exposes_detail(tmp_db, category_html, article_html, monkeypatch):
+    from data_dog.api import create_app
+    from data_dog.ricardo import parse_article_html
+    from data_dog.ricardo.client import RicardoClient
+
+    client, _ = _crawl(category_html)
+    listing_id = client.page.articles[0].id
+    detail = parse_article_html(article_html).model_copy(update={"id": listing_id})
+    # no network: the solve is what the endpoint queues, so stub the fetch it triggers
+    monkeypatch.setattr(RicardoClient, "fetch_article_detail", lambda self, article_id: detail)
+
+    api = TestClient(create_app())
+    assert api.post("/enrich/does-not-exist").status_code == 404  # a solve is not spent on an unknown id
+
+    # before enrichment the detail fields and state are present but null
+    before = api.get(f"/listings/{listing_id}").json()
+    assert before["description_html"] is None and before["enrich_state"] is None
+
+    r = api.post(f"/enrich/{listing_id}")  # TestClient runs the background task inline
+    assert r.status_code == 202 and r.json() == {"queued": listing_id, "enrich_state": "queued"}
+
+    got = api.get(f"/listings/{listing_id}").json()
+    assert "Jaeger-LeCoultre" in got["description_html"]
+    assert len(got["images"]) == 5 and got["images"][0]["url"].startswith("https://")
+    assert any(a["key"] == "watch_brand" for a in got["attributes"])
+    assert got["enrich_state"] == "done" and got["enriched_at"] and got["enrich_error"] is None
+    # the list endpoint stays lean: enrichment is detail-only
+    assert "description_html" not in api.get("/listings", params={"limit": 1}).json()["items"][0]
+
+
+def test_enrich_endpoint_records_failure_state(tmp_db, category_html, monkeypatch):
+    from data_dog import config
+    from data_dog.api import create_app
+    from data_dog.ricardo.client import ChallengeError, RicardoClient
+
+    monkeypatch.setattr(config.settings, "enrich_retries", 0)  # no retry here: assert the failed state fast
+    client, _ = _crawl(category_html)
+    listing_id = client.page.articles[0].id
+
+    def boom(self, article_id):
+        raise ChallengeError("429 challenge on https://www.ricardo.ch/de/a/x/")
+
+    monkeypatch.setattr(RicardoClient, "fetch_article_detail", boom)
+    api = TestClient(create_app())
+    assert api.post(f"/enrich/{listing_id}").status_code == 202  # accepted, then the job fails
+
+    got = api.get(f"/listings/{listing_id}").json()
+    assert got["enrich_state"] == "failed" and "ChallengeError" in got["enrich_error"]
+    assert got["description_html"] is None and got["enriched_at"] is None
+
+
+def _listing_row(detail):
+    from data_dog.db import Listing, get_session
+    from data_dog.scraper.crawler import utcnow
+
+    with get_session() as s:
+        s.add(Listing(id=detail.id, title="t", category_id=1, first_seen_at=utcnow(), last_seen_at=utcnow()))
+
+
+def test_enrich_listing_retries_a_challenge_then_stores(tmp_db, article_html, monkeypatch):
+    from data_dog import config
+    from data_dog.db import Listing, get_session
+    from data_dog.ricardo import parse_article_html
+    from data_dog.ricardo.client import ChallengeError
+
+    detail = parse_article_html(article_html)
+    _listing_row(detail)
+    monkeypatch.setattr(config.settings, "enrich_retries", 2)
+    monkeypatch.setattr(config.settings, "enrich_backoff", 5.0)
+    monkeypatch.setattr(config.settings, "enrich_backoff_max", 100.0)
+    sleeps = []
+    monkeypatch.setattr("data_dog.scraper.crawler.time.sleep", sleeps.append)
+
+    class FlakyClient:
+        def __init__(self):
+            self.calls = 0
+
+        def fetch_article_detail(self, article_id):
+            self.calls += 1
+            if self.calls < 3:
+                raise ChallengeError("429 challenge")
+            return detail
+
+    client = FlakyClient()
+    Crawler(client=client, progress=lambda m: None).enrich_listing(detail.id)
+    assert client.calls == 3
+    assert sleeps == [5.0, 10.0]  # backoff doubles between attempts
+    with get_session() as s:
+        row = s.get(Listing, detail.id)
+        assert row.enrich_state == "done" and row.enriched_at is not None and row.enrich_error is None
+        assert len(row.images) == 5
+
+
+def test_enrich_listing_gives_up_and_marks_failed(tmp_db, article_html, monkeypatch):
+    from data_dog import config
+    from data_dog.db import Listing, get_session
+    from data_dog.ricardo import parse_article_html
+    from data_dog.ricardo.client import ChallengeError
+
+    detail = parse_article_html(article_html)
+    _listing_row(detail)
+    monkeypatch.setattr(config.settings, "enrich_retries", 2)
+    monkeypatch.setattr(config.settings, "enrich_backoff", 1.0)
+    monkeypatch.setattr(config.settings, "enrich_backoff_max", 100.0)
+    sleeps = []
+    monkeypatch.setattr("data_dog.scraper.crawler.time.sleep", sleeps.append)
+
+    class DeadClient:
+        def fetch_article_detail(self, article_id):
+            raise ChallengeError("429 challenge")
+
+    Crawler(client=DeadClient(), progress=lambda m: None).enrich_listing(detail.id)
+    assert sleeps == [1.0, 2.0]  # one wait per retry, no more
+    with get_session() as s:
+        row = s.get(Listing, detail.id)
+        assert row.enrich_state == "failed"
+        assert "gave up after 3 attempts" in row.enrich_error
+        assert row.enriched_at is None
+
+
+def test_enrich_listing_does_not_retry_a_terminal_error(tmp_db, article_html, monkeypatch):
+    from data_dog import config
+    from data_dog.db import Listing, get_session
+    from data_dog.ricardo import parse_article_html
+    from data_dog.ricardo.parser import ParseError
+
+    detail = parse_article_html(article_html)
+    _listing_row(detail)
+    monkeypatch.setattr(config.settings, "enrich_retries", 3)
+    sleeps = []
+    monkeypatch.setattr("data_dog.scraper.crawler.time.sleep", sleeps.append)
+
+    class BrokenClient:
+        def fetch_article_detail(self, article_id):
+            raise ParseError("article not found in __NEXT_DATA__")
+
+    Crawler(client=BrokenClient(), progress=lambda m: None).enrich_listing(detail.id)
+    assert sleeps == []  # a parse error will not fix itself, so it is not retried
+    with get_session() as s:
+        row = s.get(Listing, detail.id)
+        assert row.enrich_state == "failed" and "ParseError" in row.enrich_error
+
+
+def test_resume_enrichments_requeues_only_due_queued_rows(tmp_db):
+    from datetime import timedelta
+
+    from data_dog.api.app import _resume_enrichments
+    from data_dog.db import Listing, get_session
+    from data_dog.scraper.crawler import utcnow
+
+    now = utcnow()
+    rows = {
+        "due-now": {"enrich_state": "queued", "enrich_retry_at": None},
+        "due-past": {"enrich_state": "queued", "enrich_retry_at": now - timedelta(seconds=5)},
+        "not-due": {"enrich_state": "queued", "enrich_retry_at": now + timedelta(seconds=300)},
+        "finished": {"enrich_state": "done", "enrich_retry_at": None},
+        "broken": {"enrich_state": "failed", "enrich_retry_at": None},
+    }
+    with get_session() as s:
+        for lid, kw in rows.items():
+            s.add(Listing(id=lid, title="t", category_id=1, first_seen_at=now, last_seen_at=now, **kw))
+
+    scheduled = []
+    _resume_enrichments(schedule=scheduled.append)
+    assert set(scheduled) == {"due-now", "due-past"}  # a future retry and terminal rows are left alone
+
+
+def test_resume_enrichments_recovers_a_queued_row(tmp_db, article_html, monkeypatch):
+    from data_dog.api.app import _resume_enrichments
+    from data_dog.db import Listing, get_session
+    from data_dog.ricardo import parse_article_html
+    from data_dog.ricardo.client import RicardoClient
+    from data_dog.scraper import Crawler
+    from data_dog.scraper.crawler import utcnow
+
+    detail = parse_article_html(article_html)
+    with get_session() as s:
+        s.add(Listing(id=detail.id, title="t", category_id=1, first_seen_at=utcnow(), last_seen_at=utcnow(),
+                      enrich_state="queued", enrich_retry_at=None))
+    monkeypatch.setattr(RicardoClient, "fetch_article_detail", lambda self, article_id: detail)
+
+    _resume_enrichments(schedule=lambda lid: Crawler().enrich_listing(lid))  # the sweep's work, in-process
+    with get_session() as s:
+        row = s.get(Listing, detail.id)
+        assert row.enrich_state == "done" and row.enriched_at is not None and row.description_html

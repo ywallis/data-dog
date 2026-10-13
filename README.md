@@ -25,11 +25,12 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 | Endpoint | Purpose |
 |---|---|
 | `GET /listings` | filter by `category_id` (subtree by default), `type=auction\|buy_now`, `min_price`, `max_price`, `q`, `condition`, `seller_id`, `ending_before`, `started_after` (new on ricardo since), `first_seen_after` (new to the database since), `seen_after`, `status` (`closed` = ended or gone), `outcome=sold\|unsold\|withdrawn`; sort by price / ending soon / newest / most bids / final price; paginated |
-| `GET /listings/{id}` | one listing |
+| `GET /listings/{id}` | one listing, plus `description_html`, `images` and `attributes` once enriched (null before), and the `enrich_state` / `enriched_at` / `enrich_error` / `enrich_retry_at` lifecycle |
 | `GET /listings/{id}/history` | price observations over time |
 | `GET /categories` | search categories (`q`, `parent_id`, `scraped_only`) |
 | `GET /categories/{id}/stats` | count / min / max / mean / median of current prices, split auction vs buy-now |
 | `POST /scrape/{slug}` | queue a crawl (one runs at a time); `mode=refresh` for the cheap incremental pass, `mode=closing` for the final-price pass |
+| `POST /enrich/{id}` | queue one article-page solve for a crawled listing (one job at a time, tens of seconds), storing its description, images and attributes; sets `enrich_state=queued`, then `done` or `failed`; a rate limit or challenge retries with exponential backoff (`DATADOG_ENRICH_RETRIES`, default 3), and a row left queued by a restart is re-queued by a background sweep (`DATADOG_ENRICH_POLL`); 404 if the listing is unknown |
 | `GET /runs`, `GET /runs/{id}` | crawl history and status |
 | `GET /health` | row counts and last run time |
 

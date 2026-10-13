@@ -11,12 +11,27 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, or_
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    or_,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase):
     pass
+
+
+JSONType = JSON().with_variant(JSONB(), "postgresql")
 
 
 class Category(Base):
@@ -79,8 +94,22 @@ class Listing(Base):
     outcome_at: Mapped[datetime | None] = mapped_column(DateTime)
     is_promo: Mapped[bool] = mapped_column(Boolean, default=False)
     image: Mapped[str | None] = mapped_column(Text)
+    description_html: Mapped[str | None] = mapped_column(Text)
+    images: Mapped[list | None] = mapped_column(JSONType)
+    attributes: Mapped[list | None] = mapped_column(JSONType)
+    # enrichment lifecycle, so a caller can tell "queued" from "failed" from "done" without logs:
+    #   NULL     never requested
+    #   queued   a solve is waiting on the lock or running (set when the job is accepted)
+    #   done     the article page was fetched and stored (enriched_at is set)
+    #   failed   the solve raised, usually a challenge or a rate limit (enrich_error says why)
+    enrich_state: Mapped[str | None] = mapped_column(String, index=True)
+    enriched_at: Mapped[datetime | None] = mapped_column(DateTime)
+    enrich_error: Mapped[str | None] = mapped_column(Text)
+    # while queued, the time the next attempt is due; a sweep re-queues a row left queued (a
+    # restart mid-backoff) once this passes, so an interrupted retry is not lost
+    enrich_retry_at: Mapped[datetime | None] = mapped_column(DateTime)
 
-    observations: Mapped[list["PriceObservation"]] = relationship(back_populates="listing", cascade="all, delete-orphan")
+    observations: Mapped[list[PriceObservation]] = relationship(back_populates="listing", cascade="all, delete-orphan")
 
     @classmethod
     def in_categories(cls, category_ids: set[int]):

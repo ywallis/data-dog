@@ -12,6 +12,12 @@ def category_html() -> str:
         return f.read()
 
 
+@pytest.fixture(scope="session")
+def article_html() -> str:
+    with gzip.open(FIXTURES / "jaeger-lecoultre-memovox-gold.article.html.gz", "rt", encoding="utf-8") as f:
+        return f.read()
+
+
 @pytest.fixture()
 def tmp_db(tmp_path, monkeypatch):
     from data_dog import config

@@ -209,14 +209,18 @@ async def _await_clearance(browser, tab, timeout_s: float) -> str:
 async def _await_page(tab, timeout_s: float = 45.0) -> str | None:
     """Capture the article the challenge reloads after the solve. The reload can itself be
     challenged (observed 2026-09-29: clearance issued, reloaded page challenged again), so
-    re-click the widget every 10 seconds while the page stays on the challenge. Returns None
-    when the article never shows (the caller can still try replaying the cookie)."""
+    re-click the widget every 10 seconds while the page stays on the challenge. The title is in
+    ``<head>`` and reads long before the streamed body finishes, while ``__NEXT_DATA__`` sits deep
+    in that body, so capturing on the title alone returns the blob truncated mid-string; wait for
+    ``readyState`` to pass ``loading`` first. Returns None when the article never shows (the caller
+    can still try replaying the cookie)."""
     deadline = time.monotonic() + timeout_s
     next_click = time.monotonic() + 10
     while time.monotonic() < deadline:
         try:
             title = await tab.evaluate("document.title")
-            if isinstance(title, str) and title:
+            ready = await tab.evaluate("document.readyState")
+            if isinstance(title, str) and title and ready in ("interactive", "complete"):
                 title = title.lower()
                 if "moment" not in title and "captcha" not in title:
                     return await tab.get_content()

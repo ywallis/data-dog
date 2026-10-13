@@ -13,11 +13,12 @@ from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from ..config import settings
 from ..db import Category, Listing, PriceObservation, ScrapeRun, get_session, init_db
 from ..scraper import Crawler
+from ..scraper.crawler import utcnow
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +64,18 @@ class ListingOut(BaseModel):
     outcome: Literal["sold", "unsold", "withdrawn"] | None
     final_price: float | None
     outcome_at: datetime | None
+
+
+class ListingDetailOut(ListingOut):
+    # article-page enrichment (see POST /enrich/{id}); null until a solve has fetched them
+    description_html: str | None
+    images: list[dict] | None
+    attributes: list[dict] | None
+    # lifecycle so a caller can tell queued from done from failed without reading logs
+    enrich_state: Literal["queued", "done", "failed"] | None
+    enriched_at: datetime | None
+    enrich_error: str | None
+    enrich_retry_at: datetime | None
 
 
 class ListingsPage(BaseModel):
@@ -135,6 +148,15 @@ def _listing_out(row: Listing) -> ListingOut:
     )
 
 
+def _listing_detail_out(row: Listing) -> ListingDetailOut:
+    return ListingDetailOut(
+        **_listing_out(row).model_dump(),
+        description_html=row.description_html, images=row.images, attributes=row.attributes,
+        enrich_state=row.enrich_state, enriched_at=row.enriched_at, enrich_error=row.enrich_error,
+        enrich_retry_at=row.enrich_retry_at,
+    )
+
+
 def _category_out(c: Category) -> CategoryOut:
     return CategoryOut(id=c.id, name=c.name, slug=c.slug, parent_id=c.parent_id, item_count=c.item_count,
                        last_scraped_at=c.last_scraped_at, url=f"https://www.ricardo.ch/de/c/{c.slug}/",
@@ -160,7 +182,9 @@ def _stats(prices: list[float]) -> PriceStats:
     return PriceStats(count=n, min=s[0], max=s[-1], mean=sum(s) / n, median=median)
 
 
-_scrape_lock = threading.Lock()  # one crawl at a time; be polite to ricardo
+_scrape_lock = threading.Lock()  # one ricardo job (crawl or enrich) at a time; be polite
+_active_enrich: set[str] = set()  # listings this process is enriching, so a sweep does not double them
+_active_lock = threading.Lock()
 
 
 def _run_crawl(slug: str, mode: str = "full") -> None:
@@ -176,13 +200,59 @@ def _run_crawl(slug: str, mode: str = "full") -> None:
             log.exception("crawl of %s failed", slug)
 
 
+def _run_enrich(listing_id: str) -> None:
+    try:
+        # the shared path retries a challenge or rate limit with exponential backoff, holding the
+        # lock only around each attempt so a wait never blocks a crawl
+        Crawler().enrich_listing(listing_id, lock=_scrape_lock)
+    finally:
+        with _active_lock:
+            _active_enrich.discard(listing_id)
+
+
+def _schedule_enrich(listing_id: str) -> None:
+    with _active_lock:
+        if listing_id in _active_enrich:
+            return
+        _active_enrich.add(listing_id)
+    threading.Thread(target=_run_enrich, args=(listing_id,), daemon=True).start()
+
+
+def _resume_enrichments(schedule=None) -> list[str]:
+    """Re-queue listings a restart left ``queued``: those due now, or with no retry time set. The
+    default ``schedule`` spawns a thread; tests pass a synchronous recorder."""
+    schedule = schedule or _schedule_enrich
+    with get_session() as s:
+        due = list(s.scalars(select(Listing.id).where(
+            Listing.enrich_state == "queued",
+            or_(Listing.enrich_retry_at.is_(None), Listing.enrich_retry_at <= utcnow()),
+        )))
+    for listing_id in due:
+        schedule(listing_id)
+    return due
+
+
+def _resume_loop(stop: threading.Event) -> None:
+    while not stop.wait(settings.enrich_poll):
+        try:
+            _resume_enrichments()
+        except Exception:
+            log.exception("enrich resume sweep failed")
+
+
 # ---------------------------------------------------------------- app
 
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
     init_db()
-    yield
+    _resume_enrichments()  # recover rows a previous process left queued mid-backoff
+    stop = threading.Event()
+    threading.Thread(target=_resume_loop, args=(stop,), daemon=True).start()
+    try:
+        yield
+    finally:
+        stop.set()
 
 
 def create_app() -> FastAPI:
@@ -325,13 +395,13 @@ def create_app() -> FastAPI:
             rows = s.scalars(stmt.order_by(order, Listing.id).limit(limit).offset(offset)).all()
             return ListingsPage(total=total or 0, limit=limit, offset=offset, price_basis=price_basis, items=[_listing_out(r) for r in rows])
 
-    @app.get("/listings/{listing_id}", response_model=ListingOut)
+    @app.get("/listings/{listing_id}", response_model=ListingDetailOut)
     def get_listing(listing_id: str):
         with get_session() as s:
             row = s.get(Listing, listing_id)
             if row is None:
                 raise HTTPException(404, "unknown listing")
-            return _listing_out(row)
+            return _listing_detail_out(row)
 
     @app.get("/listings/{listing_id}/history", response_model=list[ObservationOut])
     def listing_history(listing_id: str):
@@ -356,6 +426,31 @@ def create_app() -> FastAPI:
         """Queue a crawl of a category slug, e.g. ``agrar-forst-bauen-79574``. Crawls run one at a time."""
         background.add_task(_run_crawl, slug, mode)
         return {"queued": slug, "mode": mode}
+
+    @app.post("/enrich/{listing_id}", status_code=202)
+    def trigger_enrich(listing_id: str, background: BackgroundTasks):
+        """Queue an article-page fetch for one listing: one Turnstile solve in a real Chrome
+        (tens of seconds), then store its description HTML, image gallery and attributes. Jobs
+        run one at a time, never alongside a crawl. The listing must already exist from a crawl;
+        an article page costs a solve, so it is not spent on an id that would be skipped. The row
+        goes to ``enrich_state=queued`` now, then ``done`` or ``failed`` when the solve finishes;
+        read it back on ``GET /listings/{id}``. A job lost to a restart is re-queued by the
+        background sweep, so a rate-limited enrich is not dropped."""
+        with _active_lock:
+            if listing_id in _active_enrich:  # already in flight; do not reset its state
+                return {"queued": listing_id, "enrich_state": "queued"}
+            _active_enrich.add(listing_id)
+        with get_session() as s:
+            row = s.get(Listing, listing_id)
+            if row is None:
+                with _active_lock:
+                    _active_enrich.discard(listing_id)
+                raise HTTPException(404, "unknown listing")
+            row.enrich_state = "queued"
+            row.enrich_error = None
+            row.enrich_retry_at = None
+        background.add_task(_run_enrich, listing_id)
+        return {"queued": listing_id, "enrich_state": "queued"}
 
     @app.get("/runs", response_model=list[RunOut])
     def list_runs(limit: int = Query(50, le=500)):

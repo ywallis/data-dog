@@ -44,7 +44,10 @@ minutes; below the floor the hourly refresh observation is all there is.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import threading
+import time
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 
@@ -53,10 +56,15 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..db import Category, Listing, PriceObservation, ScrapeRun, get_session
-from ..ricardo import Article, CategoryNode, RicardoClient, SrpPage
-from ..ricardo.client import RateLimitedError  # noqa: F401  (re-exported for callers of crawl/refresh)
+from ..ricardo import Article, ArticleDetail, CategoryNode, ChallengeError, RicardoClient, SrpPage
+from ..ricardo.clearance import ClearanceError
+from ..ricardo.client import RateLimitedError
 
 log = logging.getLogger(__name__)
+
+# an article fetch that fails with one of these can succeed later once the IP rests; anything
+# else (a parse error, a layout change) will fail again, so it is not retried
+_RETRYABLE_ENRICH = (ChallengeError, RateLimitedError, ClearanceError)
 
 ProgressFn = Callable[[str], None]
 
@@ -217,6 +225,78 @@ class Crawler:
                 )
             )
         run.items_seen += 1
+
+    def store_article_detail(self, session: Session, detail: ArticleDetail) -> bool:
+        """Write the article-page fields (description HTML, gallery, attributes) onto an existing
+        listing row and mark it ``done``. Returns False when the listing was never crawled, so the
+        row is not there to update; a crawl owns the rest of the row and this never fabricates one."""
+        row = session.get(Listing, detail.id)
+        if row is None:
+            return False
+        row.description_html = detail.description_html
+        row.images = [im.model_dump(exclude_none=True) for im in detail.images]
+        row.attributes = detail.attributes
+        self.set_enrich_state(session, detail.id, "done")
+        return True
+
+    def set_enrich_state(self, session: Session, listing_id: str, state: str, error: str | None = None, retry_at: datetime | None = None) -> bool:
+        """Record the enrichment lifecycle state (queued | done | failed) so a caller can read it
+        back without logs. ``done`` stamps ``enriched_at`` and clears ``enrich_retry_at``; a queued
+        row carries ``retry_at``, the time its next attempt is due. Returns False when there is no
+        such listing row."""
+        row = session.get(Listing, listing_id)
+        if row is None:
+            return False
+        row.enrich_state = state
+        row.enrich_error = error
+        row.enrich_retry_at = retry_at
+        if state == "done":
+            row.enriched_at = utcnow()
+        return True
+
+    def enrich_listing(self, listing_id: str, *, lock: threading.Lock | None = None, progress: ProgressFn | None = None) -> None:
+        """Fetch one article page and store it, retrying a Cloudflare challenge or rate limit with
+        exponential backoff rather than failing at once. ``lock`` serialises each attempt against
+        other ricardo jobs (the API passes its scrape lock); it is held only around an attempt, so
+        the wait between retries does not block a crawl. Success marks the row ``done``; a terminal
+        error, or running out of retries, marks it ``failed``; while a retry waits the row stays
+        ``queued`` with the reason in ``enrich_error``."""
+        tell = progress or self.progress
+        attempts = max(1, settings.enrich_retries + 1)
+        hold = lock or contextlib.nullcontext()
+        delay = settings.enrich_backoff
+        last: Exception | None = None
+        retry_after: float | None = None
+        for attempt in range(1, attempts + 1):
+            with hold:
+                try:
+                    detail = self.client.fetch_article_detail(listing_id)
+                    with get_session() as session:
+                        self.store_article_detail(session, detail)
+                    tell(f"enrich {listing_id}: stored")
+                    return
+                except _RETRYABLE_ENRICH as e:
+                    last, retry_after = e, getattr(e, "retry_after", None)
+                except Exception as e:  # a parse error or a layout change will not fix itself
+                    with get_session() as session:
+                        self.set_enrich_state(session, listing_id, "failed", error=f"{type(e).__name__}: {e}")
+                    tell(f"enrich {listing_id}: failed, {type(e).__name__}: {e}")
+                    return
+            if attempt == attempts:
+                break
+            wait = min(max(delay, retry_after or 0.0), settings.enrich_backoff_max)
+            with get_session() as session:
+                self.set_enrich_state(
+                    session, listing_id, "queued",
+                    error=f"attempt {attempt}/{attempts}: {type(last).__name__}: {last}",
+                    retry_at=utcnow() + timedelta(seconds=wait),
+                )
+            tell(f"enrich {listing_id}: rate limited ({type(last).__name__}: {last}); retry {attempt}/{attempts - 1} in {wait:.0f}s")
+            time.sleep(wait)
+            delay *= 2
+        with get_session() as session:
+            self.set_enrich_state(session, listing_id, "failed", error=f"gave up after {attempts} attempts: {type(last).__name__}: {last}")
+        tell(f"enrich {listing_id}: gave up after {attempts} attempts, {type(last).__name__}: {last}")
 
     def _register_leaf_categories(self, session: Session, articles: Iterable[Article], root_id: int | None) -> None:
         """Articles may sit in category ids that appear nowhere else: not in the sitemaps, not in

@@ -20,8 +20,8 @@ from curl_cffi import requests
 
 from ..config import settings
 from .clearance import Clearance, solve_clearance
-from .models import SrpPage
-from .parser import ParseError, parse_srp_html
+from .models import ArticleDetail, SrpPage
+from .parser import ParseError, parse_article_html, parse_srp_html
 
 log = logging.getLogger(__name__)
 
@@ -187,6 +187,11 @@ class RicardoClient:
         except ChallengeError:
             self._clearance = None  # do not carry a cookie ricardo rejects
             raise
+
+    def fetch_article_detail(self, article_id: str) -> ArticleDetail:
+        """Fetch one article page (one Turnstile solve) and parse the parts worth persisting:
+        description HTML, the image gallery and the structured attributes."""
+        return parse_article_html(self.fetch_article_page(article_id))
 
     def category_url(self, slug: str, page: int = 1, **params: str) -> str:
         q = {k: v for k, v in params.items() if v is not None}

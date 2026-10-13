@@ -58,6 +58,11 @@ _BACKFILL = {
              ORDER BY o.observed_at DESC LIMIT 1)""",
         "CREATE INDEX IF NOT EXISTS ix_listings_source_category_id ON listings (source_category_id)",
     ],
+    # create_all indexes enrich_state on a fresh database; _migrate only adds the column, so the
+    # index an existing database is missing is created here (the model declares index=True)
+    ("listings", "enrich_state"): [
+        "CREATE INDEX IF NOT EXISTS ix_listings_enrich_state ON listings (enrich_state)",
+    ],
 }
 
 

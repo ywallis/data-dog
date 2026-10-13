@@ -203,6 +203,39 @@ def article(article_id: str):
 
 
 @app.command()
+def enrich(
+    article_ids: list[str] = typer.Argument(..., help="ricardo article ids or full slugs, e.g. jaeger-lecoultre-memovox-gold-1331632258"),
+):
+    """Fetch article page(s) and store the description HTML, image gallery and structured
+    attributes onto each listing row. Article pages sit behind a Turnstile challenge, so every id
+    costs one solve in a real Chrome (tens of seconds): a spot enrichment, not a bulk one. A rate
+    limit or challenge is retried with exponential backoff (see DATADOG_ENRICH_RETRIES). The
+    listing must already exist from a crawl; an id that was never crawled is reported and skipped,
+    because a crawl owns the rest of the row."""
+    import re
+
+    from .db import Listing, get_session
+    from .ricardo import RicardoClient
+    from .scraper import Crawler
+
+    client = RicardoClient()
+    crawler = Crawler(client=client, progress=typer.echo)
+    for article_id in article_ids:
+        # the row keys on the numeric ricardo id; a full slug ends in "-<id>", so take the trailing digits
+        m = re.search(r"(\d+)$", article_id)
+        listing_id = m.group(1) if m else article_id
+        with get_session() as session:
+            if not crawler.set_enrich_state(session, listing_id, "queued"):
+                typer.echo(f"{article_id}: no listing row, skipped")
+                continue
+        crawler.enrich_listing(listing_id, progress=lambda msg, aid=article_id: typer.echo(f"{aid}: {msg}"))
+        with get_session() as session:
+            row = session.get(Listing, listing_id)
+        summary = f"{len(row.images or [])} images, {len(row.attributes or [])} attributes, description {'yes' if row.description_html else 'no'}"
+        typer.echo(f"{article_id}: {row.enrich_state} ({summary})")
+
+
+@app.command()
 def copy_sqlite(
     source: str = typer.Argument("data-dog.db", help="SQLite file to copy from"),
     batch: int = typer.Option(5000, help="rows per insert"),

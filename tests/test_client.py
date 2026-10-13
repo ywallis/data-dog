@@ -195,3 +195,48 @@ def test_article_page_raises_and_drops_clearance_when_rejected(monkeypatch):
     with pytest.raises(ChallengeError):
         client.fetch_article_page("42")
     assert client._clearance is None  # a rejected cookie is not carried around
+
+
+class FakeTab:
+    """Serves one scripted ``(title, readyState)`` per poll and records how it was captured."""
+
+    def __init__(self, polls, content="<html>article</html>"):
+        self.polls = list(polls)
+        self.content = content
+        self.i = 0
+        self.content_calls = 0
+        self.ready_at_capture = None
+        self._ready = None
+
+    async def evaluate(self, expr):
+        title, ready = self.polls[min(self.i, len(self.polls) - 1)]
+        if expr == "document.title":
+            return title
+        if expr == "document.readyState":
+            self._ready = ready
+            self.i += 1
+            return ready
+        raise AssertionError(expr)
+
+    async def get_content(self):
+        self.content_calls += 1
+        self.ready_at_capture = self._ready
+        return self.content
+
+
+def test_await_page_waits_for_document_to_finish_parsing(monkeypatch):
+    import asyncio
+
+    from data_dog.ricardo import clearance
+
+    async def _no_sleep(_):
+        return None
+
+    monkeypatch.setattr(clearance.asyncio, "sleep", _no_sleep)
+    # title readable from <head> immediately, but the body is still streaming on the first poll:
+    # capturing then returned __NEXT_DATA__ truncated mid-string (live, 2026-10-13)
+    tab = FakeTab([("Tudor Black Bay", "loading"), ("Tudor Black Bay", "complete")])
+    assert asyncio.run(clearance._await_page(tab)) == "<html>article</html>"
+    assert tab.content_calls == 1              # captured exactly once, after readyState passed
+    assert tab.ready_at_capture == "complete"  # never captured while the document was still loading
+    assert tab.i == 2                          # it did not trust the first (loading) poll

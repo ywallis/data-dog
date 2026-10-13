@@ -68,6 +68,16 @@ class Settings(BaseSettings):
     # Article pages need a Cloudflare Turnstile solve in a real Chrome (see ricardo/clearance.py);
     # give up when no cf_clearance cookie shows up within this many seconds.
     clearance_timeout: float = 60.0
+    # An enrich that hits a Cloudflare challenge or rate limit retries instead of failing at once:
+    # enrich_retries extra attempts, waiting enrich_backoff seconds after the first, doubling each
+    # time up to enrich_backoff_max (a server Retry-After longer than the wait is honoured). The
+    # scrape lock is held only around an attempt, so a wait does not block a crawl.
+    enrich_retries: int = 3
+    enrich_backoff: float = 60.0
+    enrich_backoff_max: float = 900.0
+    # The server sweeps for enrichment rows a restart left queued (recovering an interrupted
+    # retry) this often, in seconds.
+    enrich_poll: float = 30.0
 
 
 settings = Settings()

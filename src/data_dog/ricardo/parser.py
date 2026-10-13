@@ -4,7 +4,8 @@ ricardo.ch renders category pages with the Next.js app router. The server stream
 Server Component payload into the HTML as a series of ``self.__next_f.push([1, "..."])`` calls.
 Inside that payload sits a dehydrated react-query cache; the entry with query key ``srp-data``
 is the complete search response: 60 articles per page, total count, filter facets and item
-counts for every category. We never need to touch the individual listing pages.
+counts for every category. Category crawls never need the individual listing pages; when one is
+fetched anyway (``parse_article_html``) it is a different, Pages Router ``__NEXT_DATA__`` blob.
 """
 
 from __future__ import annotations
@@ -13,10 +14,11 @@ import json
 import re
 from typing import Any
 
-from .models import Article, CategoryNode, SrpPage
+from .models import Article, ArticleDetail, ArticleImage, CategoryNode, SrpPage
 
 _PUSH_RE = re.compile(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)')
 _QUERIES_RE = re.compile(r'"queries":\[')
+_NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.DOTALL)
 
 
 class ParseError(RuntimeError):
@@ -116,3 +118,29 @@ def parse_srp_data(data: dict[str, Any], slug: str, page: int) -> SrpPage:
 
 def parse_srp_html(html: str, slug: str, page: int = 1) -> SrpPage:
     return parse_srp_data(find_srp_data(extract_rsc_payload(html)), slug, page)
+
+
+def extract_next_data(html: str) -> dict[str, Any]:
+    """The article page is Next.js Pages Router, so its state is one ``__NEXT_DATA__`` JSON blob
+    rather than the ``__next_f`` RSC stream the category pages use."""
+    m = _NEXT_DATA_RE.search(html)
+    if not m:
+        raise ParseError("no __NEXT_DATA__ payload found (challenge page or layout change?)")
+    try:
+        return json.loads(m.group(1))
+    except json.JSONDecodeError as e:
+        raise ParseError(f"__NEXT_DATA__ is not valid JSON (page captured mid-load?): {e}") from e
+
+
+def parse_article_html(html: str) -> ArticleDetail:
+    """Pull the persistable parts of an article page out of ``props.pageProps.article``."""
+    article = (extract_next_data(html).get("props", {}).get("pageProps", {}) or {}).get("article")
+    if not isinstance(article, dict) or article.get("id") is None:
+        raise ParseError("article not found in __NEXT_DATA__ (challenge page or layout change?)")
+    description = article.get("description") or {}
+    return ArticleDetail(
+        id=str(article["id"]),
+        description_html=description.get("html") if isinstance(description, dict) else None,
+        images=[ArticleImage.model_validate(im) for im in article.get("images") or []],
+        attributes=article.get("attributes") or [],
+    )

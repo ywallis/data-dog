@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -63,3 +64,29 @@ class SrpPage(BaseModel):
     @property
     def category_id(self) -> int | None:
         return self.breadcrumbs[-1].category_id if self.breadcrumbs else None
+
+
+class ArticleImage(BaseModel):
+    """One gallery image of an article page, at the three sizes ricardo's CDN serves:
+    ``url`` (t_1000x750), ``preview_url`` (t_100x75) and ``big_size_url`` (t_1800x1350)."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    url: str
+    preview_url: str | None = Field(default=None, alias="previewUrl")
+    big_size_url: str | None = Field(default=None, alias="bigSizeUrl")
+    max_size: int | None = Field(default=None, alias="maxSize")
+
+
+class ArticleDetail(BaseModel):
+    """What an article (item detail) page adds over the search-result card. The page is a Next.js
+    ``__NEXT_DATA__`` blob, not the RSC stream the category pages use, so it has its own parser
+    (``parse_article_html``). Only the parts worth persisting are kept; the page also carries the
+    offer, seller score, view/watchlist counts, shipping and location."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    description_html: str | None = None
+    images: list[ArticleImage] = []
+    attributes: list[dict[str, Any]] = []
