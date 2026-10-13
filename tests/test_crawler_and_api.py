@@ -153,6 +153,11 @@ def test_api_queries(tmp_db, category_html):
     assert all(i["has_auction"] for i in auctions["items"])
     assert auctions["price_basis"] == "bid_price" and r["price_basis"] == "current_price"
 
+    seller = client.page.articles[0].seller_id
+    by_seller = api.get("/listings", params={"seller_id": seller, "status": "any"}).json()
+    assert by_seller["total"] == sum(1 for a in client.page.articles if a.seller_id == seller)
+    assert by_seller["total"] < r["total"] and all(i["seller_id"] == seller for i in by_seller["items"])
+
 
 def test_buy_now_queries_use_buy_now_price(tmp_db, category_html):
     from data_dog.api import create_app

@@ -267,6 +267,7 @@ def create_app() -> FastAPI:
         max_price: float | None = Query(None, description="applies to the price basis chosen by `type`"),
         q: str | None = Query(None, description="substring match on title"),
         condition: str | None = None,
+        seller_id: str | None = None,
         ending_before: datetime | None = None,
         started_after: datetime | None = Query(None, description="ricardo listing start time after this (new on ricardo since ...)"),
         first_seen_after: datetime | None = Query(None, description="first stored by a crawl after this time (new to this database since ...)"),
@@ -302,6 +303,8 @@ def create_app() -> FastAPI:
                 stmt = stmt.where(Listing.title.ilike(f"%{q}%"))
             if condition:
                 stmt = stmt.where(Listing.condition == condition)
+            if seller_id:
+                stmt = stmt.where(Listing.seller_id == seller_id)
             if ending_before:
                 stmt = stmt.where(Listing.end_date <= ending_before)
             if started_after:
