@@ -82,7 +82,7 @@ class ListingOut(BaseModel):
 
 
 class ListingDetailOut(ListingOut):
-    # article-page enrichment (see POST /enrich/{id}); null until a solve has fetched them
+    # article-page enrichment (see POST /enrich/{id}); null until an enrichment has fetched them
     description_html: str | None
     images: list[dict] | None
     attributes: list[dict] | None
@@ -165,6 +165,33 @@ class JobOut(BaseModel):
     started_at: datetime | None
     finished_at: datetime | None
     error: str | None
+
+
+class EnrichmentOut(BaseModel):
+    """One listing an article-page enrichment was requested for, from ``POST /enrich`` or the
+    ``data-dog enrich`` command."""
+
+    id: str
+    title: str
+    url: str
+    state: Literal["queued", "done", "failed"]
+    # last change of state or error
+    updated_at: datetime | None
+    enriched_at: datetime | None
+    # while queued: why the last attempt was retried; when failed: why it gave up
+    error: str | None
+    # while queued: when the next attempt is due after a rate limit or challenge
+    retry_at: datetime | None
+    # a thread of this API process works on it now: running, waiting for the scrape lock or
+    # sleeping until retry_at. A queued row that is not active waits for the resume sweep, or
+    # belongs to another process.
+    active: bool
+
+
+class EnrichmentsPage(BaseModel):
+    # rows per state over all listings, whatever the state filter
+    counts: dict[str, int]
+    items: list[EnrichmentOut]
 
 
 class RequestOut(BaseModel):
@@ -613,11 +640,11 @@ def create_app() -> FastAPI:
 
     @app.post("/enrich/{listing_id}", status_code=202)
     def trigger_enrich(listing_id: str, background: BackgroundTasks):
-        """Queue an article-page fetch for one listing: one Turnstile solve in a real Chrome
-        (tens of seconds), then store its description HTML, image gallery and attributes. Jobs
-        run one at a time, never alongside a crawl. The listing must already exist from a crawl;
-        an article page costs a solve, so it is not spent on an id that would be skipped. The row
-        goes to ``enrich_state=queued`` now, then ``done`` or ``failed`` when the solve finishes;
+        """Queue an article-page fetch for one listing (tens of seconds), then store its
+        description HTML, image gallery and attributes. Jobs run one at a time, never alongside a
+        crawl. The listing must already exist from a crawl; an article page is expensive to
+        fetch, so it is not spent on an id that would be skipped. The row goes to
+        ``enrich_state=queued`` now, then ``done`` or ``failed`` when the fetch finishes;
         read it back on ``GET /listings/{id}``. A job lost to a restart is re-queued by the
         background sweep, so a rate-limited enrich is not dropped."""
         with _active_lock:
@@ -633,8 +660,34 @@ def create_app() -> FastAPI:
             row.enrich_state = "queued"
             row.enrich_error = None
             row.enrich_retry_at = None
+            row.enrich_updated_at = utcnow()
         background.add_task(_run_enrich, listing_id)
         return {"queued": listing_id, "enrich_state": "queued"}
+
+    @app.get("/enrich", response_model=EnrichmentsPage)
+    def list_enrichments(
+        state: Literal["queued", "done", "failed"] | None = None,
+        limit: int = Query(50, le=500),
+    ):
+        """Listings an enrichment was requested for, most recently changed first, with the count
+        per state."""
+        with get_session() as s:
+            counts = dict(s.execute(
+                select(Listing.enrich_state, func.count()).where(Listing.enrich_state.is_not(None)).group_by(Listing.enrich_state)
+            ).all())
+            stmt = select(Listing).where(Listing.enrich_state.is_not(None))
+            if state:
+                stmt = stmt.where(Listing.enrich_state == state)
+            rows = s.scalars(
+                stmt.order_by(Listing.enrich_updated_at.desc().nulls_last(), Listing.id.desc()).limit(limit)
+            ).all()
+            with _active_lock:
+                active = set(_active_enrich)
+            items = [EnrichmentOut(
+                id=r.id, title=r.title, url=r.url, state=r.enrich_state, updated_at=r.enrich_updated_at,
+                enriched_at=r.enriched_at, error=r.enrich_error, retry_at=r.enrich_retry_at, active=r.id in active,
+            ) for r in rows]
+        return EnrichmentsPage(counts={k: counts.get(k, 0) for k in ("queued", "done", "failed")}, items=items)
 
     @app.get("/runs", response_model=list[RunOut])
     def list_runs(

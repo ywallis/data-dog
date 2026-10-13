@@ -250,6 +250,7 @@ class Crawler:
         row.enrich_state = state
         row.enrich_error = error
         row.enrich_retry_at = retry_at
+        row.enrich_updated_at = utcnow()
         if state == "done":
             row.enriched_at = utcnow()
         return True

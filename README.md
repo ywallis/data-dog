@@ -30,14 +30,16 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 | `GET /categories` | search categories (`q`, `parent_id`, `scraped_only`) |
 | `GET /categories/{id}/stats` | count / min / max / mean / median of current prices, split auction vs buy-now |
 | `POST /scrape/{slug}` | queue a crawl (one runs at a time); `mode=refresh` for the cheap incremental pass, `mode=closing` for the final-price pass |
-| `POST /enrich/{id}` | queue one article-page solve for a crawled listing (one job at a time, tens of seconds), storing its description, images and attributes; sets `enrich_state=queued`, then `done` or `failed`; a rate limit or challenge retries with exponential backoff (`DATADOG_ENRICH_RETRIES`, default 3), and a row left queued by a restart is re-queued by a background sweep (`DATADOG_ENRICH_POLL`); 404 if the listing is unknown |
+| `POST /enrich/{id}` | queue one article-page fetch for a crawled listing (one job at a time, tens of seconds), storing its description, images and attributes; sets `enrich_state=queued`, then `done` or `failed`; a rate limit or challenge retries with exponential backoff (`DATADOG_ENRICH_RETRIES`, default 3), and a row left queued by a restart is re-queued by a background sweep (`DATADOG_ENRICH_POLL`); 404 if the listing is unknown |
+| `GET /enrich` | listings an enrichment was requested for, most recently changed first, filter by `state`; `active` marks one a thread of this API process works on, and `counts` gives the rows per state |
 | `GET /scrape/queue` | crawls queued through `POST /scrape` in this API process and their state |
 | `GET /runs`, `GET /runs/{id}` | crawl history and status, filter by `status` and `kind`; `stale` marks a running row whose process most likely died |
 | `GET /requests`, `GET /requests/stats` | the API's own request log: latest requests, and counts, errors and latency per time bucket, endpoint and client |
 | `GET /health` | row counts and last run time |
 
 `/dashboard` is a page for people on top of these endpoints: running, stale and queued crawls, a
-form to start one, recent runs, and the API traffic. Its own calls send `X-Data-Dog-Client:
+form to start one, enrichments with a form and a retry for failed ones, recent runs, and the API
+traffic. Its own calls send `X-Data-Dog-Client:
 dashboard` and are left out of the request log, as are the docs pages. Rows older than
 `DATADOG_REQUEST_LOG_DAYS` (30) are deleted, and 0 turns the log off. A crawl stores a heartbeat
 (`scrape_runs.updated_at`) with every page, so a run that has stored nothing for

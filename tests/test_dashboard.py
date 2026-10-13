@@ -107,3 +107,44 @@ def test_dashboard_page_is_served_and_hidden_from_the_schema(tmp_db):
     assert r.status_code == 200 and "text/html" in r.headers["content-type"]
     assert "<title>data-dog control plane</title>" in r.text
     assert "/dashboard" not in api.get("/openapi.json").json()["paths"]
+
+
+def test_enrich_list_shows_requested_listings_newest_first_with_counts(tmp_db, monkeypatch):
+    import importlib
+
+    from data_dog.api import create_app
+    from data_dog.db import Listing, get_session
+
+    app_module = importlib.import_module("data_dog.api.app")
+    now = utcnow()
+    with get_session() as s:
+        for i, (state, age, retry) in enumerate([("done", 30, None), ("failed", 10, None), ("queued", 1, now + timedelta(minutes=5))]):
+            s.add(Listing(id=str(100 + i), title=f"t{i}", category_id=1, first_seen_at=now, last_seen_at=now,
+                          enrich_state=state, enrich_updated_at=now - timedelta(minutes=age), enrich_retry_at=retry))
+        s.add(Listing(id="200", title="never asked", category_id=1, first_seen_at=now, last_seen_at=now))
+    monkeypatch.setattr(app_module, "_active_enrich", {"102"})  # a thread sleeps until retry_at
+
+    api = TestClient(create_app())
+    page = api.get("/enrich").json()
+    assert page["counts"] == {"queued": 1, "done": 1, "failed": 1}
+    assert [(e["id"], e["state"], e["active"]) for e in page["items"]] == [("102", "queued", True), ("101", "failed", False), ("100", "done", False)]
+    assert page["items"][0]["retry_at"] and page["items"][0]["url"].startswith("https://www.ricardo.ch/")
+
+    failed = api.get("/enrich", params={"state": "failed"}).json()
+    assert [e["id"] for e in failed["items"]] == ["101"] and failed["counts"]["done"] == 1
+
+
+def test_enrich_endpoint_stamps_the_change_time(tmp_db, monkeypatch):
+    import importlib
+
+    from data_dog.api import create_app
+    from data_dog.db import Listing, get_session
+
+    app_module = importlib.import_module("data_dog.api.app")
+    monkeypatch.setattr(app_module, "_run_enrich", lambda listing_id: None)  # no solve
+    with get_session() as s:
+        s.add(Listing(id="1", title="t", category_id=1, first_seen_at=utcnow(), last_seen_at=utcnow()))
+    api = TestClient(create_app())
+    assert api.post("/enrich/1").status_code == 202
+    [item] = api.get("/enrich").json()["items"]
+    assert item["state"] == "queued" and item["updated_at"] is not None

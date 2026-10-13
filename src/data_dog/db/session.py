@@ -63,6 +63,10 @@ _BACKFILL = {
     ("listings", "enrich_state"): [
         "CREATE INDEX IF NOT EXISTS ix_listings_enrich_state ON listings (enrich_state)",
     ],
+    # the best guess for rows enriched before the column existed; a failed one has no time at all
+    ("listings", "enrich_updated_at"): [
+        "UPDATE listings SET enrich_updated_at = COALESCE(enriched_at, enrich_retry_at) WHERE enrich_state IS NOT NULL",
+    ],
 }
 
 

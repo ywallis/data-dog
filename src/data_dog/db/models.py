@@ -109,6 +109,8 @@ class Listing(Base):
     # while queued, the time the next attempt is due; a sweep re-queues a row left queued (a
     # restart mid-backoff) once this passes, so an interrupted retry is not lost
     enrich_retry_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # last change of enrich_state or enrich_error, so the dashboard lists enrichments newest first
+    enrich_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
 
     observations: Mapped[list[PriceObservation]] = relationship(back_populates="listing", cascade="all, delete-orphan")
 

@@ -119,6 +119,9 @@
   .status-2 { color: var(--text); } .status-4 { color: var(--s-4xx); } .status-5 { color: var(--crit); font-weight: 600; }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--good); }
   .dot.off { background: var(--muted); } .dot.bad { background: var(--crit); }
+  form.inline { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+  form.inline input { max-width: 360px; }
+  td.title { max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
   details summary { cursor: pointer; color: var(--text-2); font-size: 13px; margin: 6px 0; }
 </style>
 </head>
@@ -161,6 +164,29 @@
       <div class="quick" id="quick"><span class="muted">loading…</span></div>
     </section>
   </div>
+
+  <section class="card" aria-labelledby="h-enrich">
+    <h2 id="h-enrich">Enrichments
+      <span class="right">
+        <span class="seg" id="enrich-filter">
+          <button type="button" data-state="" aria-pressed="true">all</button>
+          <button type="button" data-state="queued" aria-pressed="false">queued</button>
+          <button type="button" data-state="failed" aria-pressed="false">failed</button>
+          <button type="button" data-state="done" aria-pressed="false">done</button>
+        </span>
+      </span>
+    </h2>
+    <form class="inline" id="enrich-form">
+      <input type="text" id="enrich-id" placeholder="listing id or ricardo article URL" autocomplete="off" required aria-label="Listing id or ricardo article URL">
+      <button class="primary" type="submit" id="enrich-start">Enrich</button>
+    </form>
+    <div id="enrich-msg"></div>
+    <div class="table-wrap scroll"><table>
+      <thead><tr><th>Listing</th><th>State</th><th>Updated</th><th>Next attempt</th><th>Error</th><th></th></tr></thead>
+      <tbody id="enrichments"></tbody>
+    </table></div>
+    <p class="muted" style="font-size:12px;margin:10px 0 0">Each enrichment fetches one article page (tens of seconds) and never runs alongside a crawl of this API process. A rate limit or challenge is retried with backoff.</p>
+  </section>
 
   <section class="card" aria-labelledby="h-runs">
     <h2 id="h-runs">Recent runs
@@ -228,7 +254,7 @@
 <script>
 "use strict";
 const POLL_MS = 5000;
-const state = { hours: 24, kind: "", paused: false, errorsOnly: false, running: [] };
+const state = { hours: 24, kind: "", enrichState: "", paused: false, errorsOnly: false, running: [] };
 const $ = (id) => document.getElementById(id);
 
 // Every call carries this header so the API leaves it out of its request log.
@@ -252,6 +278,7 @@ function dur(sec) {
   if (sec < 86400) return Math.floor(sec / 3600) + "h " + String(Math.floor(sec % 3600 / 60)).padStart(2, "0") + "m";
   return Math.floor(sec / 86400) + "d " + Math.floor(sec % 86400 / 3600) + "h";
 }
+function until(d) { return d ? (d > Date.now() ? "in " + dur((d - Date.now()) / 1000) : "due now") : "–"; }
 function ago(d) { return d ? dur((Date.now() - d) / 1000) + " ago" : "–"; }
 function abs(d) { return d ? d.toLocaleString() : ""; }
 function timeCell(s) { const d = parseTs(s); return `<span title="${esc(abs(d))}">${esc(ago(d))}</span>`; }
@@ -358,6 +385,59 @@ $("quick").addEventListener("click", (e) => {
   if (b) trigger(b.dataset.slug, b.dataset.mode);
 });
 
+// ------------------------------------------------------------------ enrichments
+
+// What a queued row is doing: the API stores only "queued", the rest comes from active and retry_at.
+function enrichBadge(e) {
+  if (e.state !== "queued") return badge(e.state);
+  const retry = parseTs(e.retry_at);
+  if (!e.active) return badge("queued", "queued, not active");
+  return retry && retry > Date.now() ? badge("queued", "waiting to retry") : badge("running", "running");
+}
+
+async function loadEnrichments() {
+  const page = await api(`/enrich?limit=100${state.enrichState ? "&state=" + state.enrichState : ""}`);
+  const total = page.counts.queued + page.counts.done + page.counts.failed;
+  $("enrich-filter").querySelectorAll("button").forEach((b) => {
+    const k = b.dataset.state;
+    b.textContent = `${k || "all"} ${n(k ? page.counts[k] : total)}`;
+  });
+  $("enrichments").innerHTML = page.items.map((e) => {
+    const next = e.state === "queued" && e.retry_at ? until(parseTs(e.retry_at)) : e.state === "queued" && !e.active ? "after the next sweep" : "–";
+    return `<tr><td class="title"><a href="${esc(e.url)}" target="_blank" rel="noopener" title="${esc(e.title)}">${esc(e.title)}</a>
+        <span class="mono muted">${esc(e.id)}</span></td>
+      <td>${enrichBadge(e)}</td><td>${timeCell(e.updated_at)}</td><td>${esc(next)}</td>
+      <td class="err" title="${esc(e.error)}">${esc(e.error || "")}</td>
+      <td>${e.state === "failed" ? `<button type="button" class="small" data-enrich="${esc(e.id)}">retry</button>` : ""}</td></tr>`;
+  }).join("") || `<tr><td colspan="6" class="empty">No enrichment requested${state.enrichState ? " in this state" : ""}.</td></tr>`;
+}
+
+async function enrich(listingId) {
+  const msg = $("enrich-msg");
+  $("enrich-start").disabled = true;
+  try {
+    await api(`/enrich/${encodeURIComponent(listingId)}`, { method: "POST" });
+    msg.innerHTML = `<div class="notice ok">Queued enrichment of <code>${esc(listingId)}</code>.</div>`;
+    refreshAll();
+  } catch (e) {
+    const text = e.message.startsWith("404") ? `No listing ${listingId}: only a crawled listing can be enriched.` : e.message;
+    msg.innerHTML = `<div class="notice error">${esc(text)}</div>`;
+  } finally {
+    $("enrich-start").disabled = false;
+  }
+}
+
+$("enrich-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  // a listing row keys on the numeric ricardo id, and an article URL or slug ends in "-<id>"
+  const raw = $("enrich-id").value.trim(), m = raw.match(/(\d+)\/?(?:[?#].*)?$/);
+  enrich(m ? m[1] : raw);
+});
+$("enrichments").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-enrich]");
+  if (b) enrich(b.dataset.enrich);
+});
+
 // ------------------------------------------------------------------ traffic
 
 function kpi(label, value, sub) { return `<div class="kpi"><div class="label">${esc(label)}</div><div class="value">${value}</div><div class="sub">${sub || "&nbsp;"}</div></div>`; }
@@ -462,6 +542,7 @@ function segment(id, attr, onPick) {
   });
 }
 segment("window", "hours", (v) => { state.hours = +v; loadTraffic().catch(showError); });
+segment("enrich-filter", "state", (v) => { state.enrichState = v; loadEnrichments().catch(showError); });
 segment("kind-filter", "kind", (v) => { state.kind = v; loadRuns().catch(showError); });
 $("errors-only").addEventListener("change", (e) => { state.errorsOnly = e.target.checked; loadTraffic().catch(showError); });
 $("pause").addEventListener("click", () => {
@@ -477,7 +558,7 @@ function showError(e) {
 
 async function refreshAll() {
   try {
-    await Promise.all([loadHealth(), loadScrapes(), loadRuns(), loadTraffic()]);
+    await Promise.all([loadHealth(), loadScrapes(), loadEnrichments(), loadRuns(), loadTraffic()]);
     $("live-dot").className = state.paused ? "dot off" : "dot";
     $("updated").textContent = "updated " + new Date().toLocaleTimeString();
   } catch (e) { showError(e); }
