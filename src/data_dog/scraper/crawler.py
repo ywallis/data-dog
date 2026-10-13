@@ -322,6 +322,7 @@ class Crawler:
                 run = session.get(ScrapeRun, run_id)
                 assert run is not None
                 run.pages_fetched += 1
+                run.updated_at = now
                 self._register_leaf_categories(session, page.articles, first.category_id)
                 for a in page.articles:
                     self._upsert_article(session, a, run, now)
@@ -499,6 +500,7 @@ class Crawler:
                 run = session.get(ScrapeRun, run_id)
                 assert run is not None
                 run.pages_fetched += 1
+                run.updated_at = now
                 self._register_leaf_categories(session, page.articles, page.category_id)
                 for a in page.articles:
                     self._upsert_article(session, a, run, now)

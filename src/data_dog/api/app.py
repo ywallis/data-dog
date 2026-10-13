@@ -1,24 +1,39 @@
 """Query API for agents. Read-only except for triggering scrapes.
 
-Run with ``data-dog serve``; interactive docs at ``/docs`` and the schema at ``/openapi.json``.
+Run with ``data-dog serve``; interactive docs at ``/docs``, the schema at ``/openapi.json`` and a
+control plane for people at ``/dashboard`` (running and queued crawls, a trigger form, and the
+request log of this API).
 """
 
 from __future__ import annotations
 
+import itertools
 import logging
 import threading
+import time
+from collections import deque
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Literal
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
+from starlette.concurrency import run_in_threadpool
 
 from ..config import settings
-from ..db import Category, Listing, PriceObservation, ScrapeRun, get_session, init_db
-from ..scraper import Crawler
-from ..scraper.crawler import utcnow
+from ..db import (
+    ApiRequest,
+    Category,
+    Listing,
+    PriceObservation,
+    ScrapeRun,
+    get_session,
+    init_db,
+)
+from ..scraper import Crawler, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -125,6 +140,10 @@ class RunOut(BaseModel):
     kind: str  # full | refresh | closing
     started_at: datetime
     finished_at: datetime | None
+    # last stored page; None until the first one
+    updated_at: datetime | None
+    # running, but no page stored for DATADOG_STALE_RUN_AFTER seconds: the process most likely died
+    stale: bool
     pages_fetched: int
     items_seen: int
     items_new: int
@@ -132,6 +151,71 @@ class RunOut(BaseModel):
     items_closed: int
     reported_total: int | None
     error: str | None
+
+
+class JobOut(BaseModel):
+    """A crawl queued through ``POST /scrape`` in this API process. Crawls started elsewhere
+    (``data-dog watch``) only show up in ``/runs``."""
+
+    id: int
+    slug: str
+    mode: str
+    state: Literal["queued", "running", "done", "failed"]
+    queued_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    error: str | None
+
+
+class RequestOut(BaseModel):
+    at: datetime
+    method: str
+    route: str
+    path: str
+    query: str | None
+    status_code: int
+    duration_ms: float
+    client: str | None
+    user_agent: str | None
+
+
+class RequestBucket(BaseModel):
+    start: datetime
+    ok: int  # status < 400
+    client_error: int  # 4xx
+    server_error: int  # 5xx
+
+
+class RouteStats(BaseModel):
+    method: str
+    route: str
+    count: int
+    client_errors: int
+    server_errors: int
+    p50_ms: float
+    p95_ms: float
+    last_at: datetime
+
+
+class ClientStats(BaseModel):
+    client: str | None
+    user_agent: str | None
+    count: int
+    last_at: datetime
+
+
+class RequestStats(BaseModel):
+    hours: float
+    since: datetime
+    total: int
+    client_errors: int
+    server_errors: int
+    p50_ms: float | None
+    p95_ms: float | None
+    bucket_seconds: int
+    buckets: list[RequestBucket]
+    routes: list[RouteStats]
+    clients: list[ClientStats]
 
 
 # ---------------------------------------------------------------- helpers
@@ -173,6 +257,17 @@ def _subtree_ids(session, root_id: int) -> set[int]:
     return ids
 
 
+def _run_out(r: ScrapeRun, now: datetime) -> RunOut:
+    last_sign = r.updated_at or r.started_at
+    stale = r.status == "running" and last_sign < now - timedelta(seconds=settings.stale_run_after)
+    return RunOut.model_validate({**{k: getattr(r, k) for k in RunOut.model_fields if k != "stale"}, "stale": stale})
+
+
+def _percentile(sorted_values: list[float], q: float) -> float:
+    """Nearest-rank percentile of an already sorted, non-empty list."""
+    return sorted_values[min(len(sorted_values) - 1, int(q * len(sorted_values)))]
+
+
 def _stats(prices: list[float]) -> PriceStats:
     if not prices:
         return PriceStats(count=0, min=None, max=None, mean=None, median=None)
@@ -185,19 +280,75 @@ def _stats(prices: list[float]) -> PriceStats:
 _scrape_lock = threading.Lock()  # one ricardo job (crawl or enrich) at a time; be polite
 _active_enrich: set[str] = set()  # listings this process is enriching, so a sweep does not double them
 _active_lock = threading.Lock()
+_jobs: deque[JobOut] = deque(maxlen=100)  # newest last; what POST /scrape queued in this process
+_job_ids = itertools.count(1)
 
 
-def _run_crawl(slug: str, mode: str = "full") -> None:
+def _queue_job(slug: str, mode: str) -> JobOut:
+    job = JobOut(id=next(_job_ids), slug=slug, mode=mode, state="queued", queued_at=utcnow(),
+                 started_at=None, finished_at=None, error=None)
+    _jobs.append(job)
+    return job
+
+
+def _run_crawl(job: JobOut) -> None:
     with _scrape_lock:
+        job.state, job.started_at = "running", utcnow()
         try:
-            if mode == "refresh":
-                Crawler().refresh_category(slug)
-            elif mode == "closing":
-                Crawler().closing_pass(slug)
+            if job.mode == "refresh":
+                Crawler().refresh_category(job.slug)
+            elif job.mode == "closing":
+                Crawler().closing_pass(job.slug)
             else:
-                Crawler().crawl_category(slug)
-        except Exception:  # the run row records the error
-            log.exception("crawl of %s failed", slug)
+                Crawler().crawl_category(job.slug)
+            job.state = "done"
+        except Exception as e:  # the run row records the error too
+            log.exception("crawl of %s failed", job.slug)
+            job.state, job.error = "failed", f"{type(e).__name__}: {e}"
+        job.finished_at = utcnow()
+
+
+# ---------------------------------------------------------------- request log
+
+# not recorded: the dashboard page and the docs, and every call the dashboard makes (it polls
+# every few seconds and would drown what agents do)
+_UNLOGGED_PREFIXES = ("/dashboard", "/docs", "/redoc", "/openapi.json", "/favicon.ico")
+DASHBOARD_HEADER = "x-data-dog-client"
+_PRUNE_EVERY = 3600.0  # seconds
+_last_prune = float("-inf")
+
+
+def _should_log(request: Request) -> bool:
+    return (
+        settings.request_log_days > 0
+        and not request.url.path.startswith(_UNLOGGED_PREFIXES)
+        and request.headers.get(DASHBOARD_HEADER) != "dashboard"
+    )
+
+
+def _prune_requests() -> None:
+    global _last_prune
+    _last_prune = time.monotonic()
+    with get_session() as s:
+        s.execute(delete(ApiRequest).where(ApiRequest.at < utcnow() - timedelta(days=settings.request_log_days)))
+
+
+def _record_request(row: dict) -> None:
+    try:
+        with get_session() as s:
+            s.add(ApiRequest(**row))
+        if time.monotonic() - _last_prune > _PRUNE_EVERY:
+            _prune_requests()
+    except Exception:  # losing a log row must never fail the request it describes
+        log.warning("could not record request %s", row.get("path"), exc_info=True)
+
+
+def _bucket_seconds(hours: float) -> int:
+    """Smallest bucket that splits the window into at most 48 columns."""
+    for size in (60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400):
+        if hours * 3600 / size <= 48:
+            return size
+    return 86400
 
 
 def _run_enrich(listing_id: str) -> None:
@@ -246,6 +397,8 @@ def _resume_loop(stop: threading.Event) -> None:
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
     init_db()
+    if settings.request_log_days > 0:
+        _prune_requests()
     _resume_enrichments()  # recover rows a previous process left queued mid-backoff
     stop = threading.Event()
     threading.Thread(target=_resume_loop, args=(stop,), daemon=True).start()
@@ -262,6 +415,30 @@ def create_app() -> FastAPI:
         description="Current bid / buy-now prices for ricardo.ch categories. Prices are CHF.",
         lifespan=_lifespan,
     )
+
+    @app.middleware("http")
+    async def log_requests(request: Request, call_next):
+        if not _should_log(request):
+            return await call_next(request)
+        started_at, t0 = utcnow(), time.perf_counter()
+        status = 500  # an unhandled exception never produces a response here
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            route = request.scope.get("route")
+            await run_in_threadpool(_record_request, {
+                "at": started_at,
+                "method": request.method,
+                "route": getattr(route, "path", None) or request.url.path,
+                "path": request.url.path,
+                "query": request.url.query or None,
+                "status_code": status,
+                "duration_ms": (time.perf_counter() - t0) * 1000,
+                "client": request.client.host if request.client else None,
+                "user_agent": request.headers.get("user-agent"),
+            })
 
     @app.get("/health")
     def health() -> dict:
@@ -423,9 +600,16 @@ def create_app() -> FastAPI:
             "closing: listings above the price floor ending within minutes (about one request)",
         ),
     ):
-        """Queue a crawl of a category slug, e.g. ``agrar-forst-bauen-79574``. Crawls run one at a time."""
-        background.add_task(_run_crawl, slug, mode)
-        return {"queued": slug, "mode": mode}
+        """Queue a crawl of a category slug, e.g. ``agrar-forst-bauen-79574``. Crawls run one at a
+        time per API process; ``GET /scrape/queue`` shows where this one stands."""
+        job = _queue_job(slug, mode)
+        background.add_task(_run_crawl, job)
+        return {"queued": slug, "mode": mode, "job_id": job.id}
+
+    @app.get("/scrape/queue", response_model=list[JobOut])
+    def scrape_queue():
+        """Crawls queued through ``POST /scrape`` since this API process started, newest first."""
+        return list(reversed(_jobs))
 
     @app.post("/enrich/{listing_id}", status_code=202)
     def trigger_enrich(listing_id: str, background: BackgroundTasks):
@@ -453,10 +637,20 @@ def create_app() -> FastAPI:
         return {"queued": listing_id, "enrich_state": "queued"}
 
     @app.get("/runs", response_model=list[RunOut])
-    def list_runs(limit: int = Query(50, le=500)):
+    def list_runs(
+        limit: int = Query(50, le=500),
+        status: Literal["running", "done", "failed"] | None = None,
+        kind: Literal["full", "refresh", "closing"] | None = None,
+    ):
         with get_session() as s:
-            rows = s.scalars(select(ScrapeRun).order_by(ScrapeRun.id.desc()).limit(limit)).all()
-            return [RunOut.model_validate(r, from_attributes=True) for r in rows]
+            stmt = select(ScrapeRun)
+            if status:
+                stmt = stmt.where(ScrapeRun.status == status)
+            if kind:
+                stmt = stmt.where(ScrapeRun.kind == kind)
+            rows = s.scalars(stmt.order_by(ScrapeRun.id.desc()).limit(limit)).all()
+            now = utcnow()
+            return [_run_out(r, now) for r in rows]
 
     @app.get("/runs/{run_id}", response_model=RunOut)
     def get_run(run_id: int):
@@ -464,7 +658,77 @@ def create_app() -> FastAPI:
             r = s.get(ScrapeRun, run_id)
             if r is None:
                 raise HTTPException(404, "unknown run")
-            return RunOut.model_validate(r, from_attributes=True)
+            return _run_out(r, utcnow())
+
+    @app.get("/requests", response_model=list[RequestOut])
+    def list_requests(
+        limit: int = Query(100, le=1000),
+        route: str | None = Query(None, description="route template, e.g. /listings/{listing_id}"),
+        min_status: int | None = Query(None, description="e.g. 400 for errors only"),
+    ):
+        """Requests this API served, newest first. Dashboard calls and docs pages are not recorded."""
+        with get_session() as s:
+            stmt = select(ApiRequest)
+            if route:
+                stmt = stmt.where(ApiRequest.route == route)
+            if min_status:
+                stmt = stmt.where(ApiRequest.status_code >= min_status)
+            rows = s.scalars(stmt.order_by(ApiRequest.id.desc()).limit(limit)).all()
+            return [RequestOut.model_validate(r, from_attributes=True) for r in rows]
+
+    @app.get("/requests/stats", response_model=RequestStats)
+    def request_stats(hours: float = Query(24, gt=0, le=24 * 90)):
+        """Request counts, errors and latency over the last ``hours``, per time bucket, per
+        route and per client."""
+        now = utcnow()
+        since = now - timedelta(hours=hours)
+        with get_session() as s:
+            rows = s.execute(
+                select(ApiRequest.at, ApiRequest.method, ApiRequest.route, ApiRequest.status_code,
+                       ApiRequest.duration_ms, ApiRequest.client, ApiRequest.user_agent)
+                .where(ApiRequest.at >= since)
+            ).all()
+        size = _bucket_seconds(hours)
+        epoch = datetime(1970, 1, 1)
+        def bucket_of(t: datetime) -> int:  # unix seconds, floored to the bucket size
+            return int((t - epoch).total_seconds()) // size * size
+
+        # every bucket of the window, so quiet stretches show as empty columns rather than gaps
+        buckets = {k: [0, 0, 0] for k in range(bucket_of(since), bucket_of(now) + size, size)}
+        routes: dict[tuple[str, str], list] = {}
+        clients: dict[tuple[str | None, str | None], list] = {}
+        for at, method, route, code, ms, client, ua in rows:
+            cls = 0 if code < 400 else 1 if code < 500 else 2
+            buckets.setdefault(bucket_of(at), [0, 0, 0])[cls] += 1
+            r = routes.setdefault((method, route), [[], 0, 0, at])
+            r[0].append(ms)
+            r[1] += cls == 1
+            r[2] += cls == 2
+            r[3] = max(r[3], at)
+            c = clients.setdefault((client, ua), [0, at])
+            c[0] += 1
+            c[1] = max(c[1], at)
+        all_ms = sorted(ms for *_, ms, _, _ in rows)
+        route_out = []
+        for (method, route), (ms_list, ce, se, last) in routes.items():
+            ms_list.sort()
+            route_out.append(RouteStats(method=method, route=route, count=len(ms_list), client_errors=ce, server_errors=se,
+                                        p50_ms=_percentile(ms_list, 0.5), p95_ms=_percentile(ms_list, 0.95), last_at=last))
+        return RequestStats(
+            hours=hours, since=since, total=len(rows),
+            client_errors=sum(r.client_errors for r in route_out), server_errors=sum(r.server_errors for r in route_out),
+            p50_ms=_percentile(all_ms, 0.5) if all_ms else None, p95_ms=_percentile(all_ms, 0.95) if all_ms else None,
+            bucket_seconds=size,
+            buckets=[RequestBucket(start=epoch + timedelta(seconds=k), ok=v[0], client_error=v[1], server_error=v[2])
+                     for k, v in sorted(buckets.items())],
+            routes=sorted(route_out, key=lambda r: -r.count),
+            clients=[ClientStats(client=k[0], user_agent=k[1], count=v[0], last_at=v[1])
+                     for k, v in sorted(clients.items(), key=lambda kv: -kv[1][0])][:50],
+        )
+
+    @app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
+    def dashboard():
+        return HTMLResponse((Path(__file__).parent / "dashboard.html").read_text(encoding="utf-8"))
 
     return app
 
