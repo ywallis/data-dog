@@ -9,7 +9,7 @@ HTTP API that other agents can query.
 uv sync
 uv run data-dog sync-categories                  # ~1700 categories + ricardo's item counts (2 requests)
 uv run data-dog scrape agrar-forst-bauen-79574   # crawl one category incl. sub-categories (~8 min for 28k items)
-uv run data-dog serve                            # API on http://127.0.0.1:8000, docs at /docs, control plane at /dashboard
+uv run data-dog serve                            # API on http://127.0.0.1:8000, docs at /docs, control plane at /dashboard (start the watch loop there)
 uv run data-dog refresh agrar-forst-bauen-79574  # only new + soon-ending listings (a handful of requests)
 uv run data-dog closing agrar-forst-bauen-79574  # listings >= 500 CHF ending within 15 min (one request)
 uv run data-dog set-floor agrar-forst-bauen-79574 200   # closing pass floor for this category (leave out the price to reset)
@@ -32,21 +32,26 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 | `POST /scrape/{slug}` | queue a crawl (one runs at a time); `mode=refresh` for the cheap incremental pass, `mode=closing` for the final-price pass |
 | `POST /enrich/{id}` | queue one article-page fetch for a crawled listing (one job at a time, tens of seconds), storing its description, images and attributes; sets `enrich_state=queued`, then `done` or `failed`; a rate limit or challenge retries with exponential backoff (`DATADOG_ENRICH_RETRIES`, default 3), and a row left queued by a restart is re-queued by a background sweep (`DATADOG_ENRICH_POLL`); 404 if the listing is unknown |
 | `GET /enrich` | listings an enrichment was requested for, most recently changed first, filter by `state`; `active` marks one a thread of this API process works on, and `counts` gives the rows per state |
+| `GET /watch` | the watch loop of this API process: config, what it does now (`activity`, `current_slug`, `sleeping_until`, `rate_limited_until`), the last pass per category and its recent log |
+| `PUT /watch` | start the watch loop (`slugs`, `every`, `full_every`, `closing_every`, `full_at`, the same options as `data-dog watch`), or change the config of the running one; saved, so it starts again when the API restarts |
+| `DELETE /watch` | stop the watch loop and keep it stopped after a restart; a pass in progress aborts at its next page |
 | `GET /scrape/queue` | crawls queued through `POST /scrape` in this API process and their state |
 | `GET /runs`, `GET /runs/{id}` | crawl history and status, filter by `status` and `kind`; `stale` marks a running row whose process most likely died |
 | `GET /requests`, `GET /requests/stats` | the API's own request log: latest requests, and counts, errors and latency per time bucket, endpoint and client |
 | `GET /health` | row counts and last run time |
 
-`/dashboard` is a page for people on top of these endpoints: running, stale and queued crawls, a
-form to start one, enrichments with a form and a retry for failed ones, recent runs, and the API
+`/dashboard` is a page for people on top of these endpoints: the watch loop with a form to start,
+change and stop it, running, stale and queued crawls, a form to start one, enrichments with a form and a retry for failed ones, recent runs, and the API
 traffic. Its own calls send `X-Data-Dog-Client:
 dashboard` and are left out of the request log, as are the docs pages. Rows older than
 `DATADOG_REQUEST_LOG_DAYS` (30) are deleted, and 0 turns the log off. A crawl stores a heartbeat
 (`scrape_runs.updated_at`) with every page, so a run that has stored nothing for
 `DATADOG_STALE_RUN_AFTER` seconds (20 minutes) shows as stale instead of running forever.
-`POST /scrape` serialises crawls inside one API process only: a crawl started from the dashboard
-while `data-dog watch` runs elsewhere hits ricardo from the same IP in parallel, so the page asks
-first.
+The watch loop started from the dashboard, `POST /scrape` and `POST /enrich` share one lock inside
+the API process, so they wait for each other. `data-dog watch` in a terminal is another process
+and does not take that lock: a crawl started from the dashboard while it runs hits ricardo from
+the same IP in parallel, so the page asks first. Run the watch loop in one of the two places only.
+The watch config lives in the `watch_config` table (one row); `data-dog watch` ignores it.
 
 `current_price` is the running bid for auctions and the fixed price otherwise. All prices are CHF.
 
@@ -196,6 +201,7 @@ into an empty Postgres database once.
   `category_id` subtree queries match either.
 * `scrape_runs`: one row per crawl with counters, errors and `kind` (`full`, `refresh` or `closing`).
 * `api_requests`: one row per request the API served (route template, status, duration, client).
+* `watch_config`: the watch loop started from the dashboard and whether it is enabled.
 
 ## Layout
 
@@ -205,6 +211,7 @@ src/data_dog/
   ricardo/           HTTP client (curl_cffi) + page parser + pydantic models + Turnstile solver
   db/                SQLAlchemy models + session
   scraper/crawler.py category crawl, subtree split, upserts, close-out of missing listings
+  scraper/watch.py   the watch loop, shared by `data-dog watch` and the API
   api/app.py         FastAPI
   api/dashboard.html control plane page, served at /dashboard (plain HTML + JS, no build step)
   cli.py             data-dog sync-categories | discover | scrape | refresh | closing | watch | serve
@@ -220,7 +227,7 @@ Pick the categories you care about and `watch` them.
 
 ## Not done yet / next steps
 
-* Scheduler beyond the `watch` loop (systemd timer or cron calling `data-dog scrape`).
+* Start `data-dog serve` at boot (a systemd unit); the watch loop then resumes on its own.
 * Watch whether `cf_clearance` replay becomes viable again from a rested IP (see Access); only
   then would fetching closing auctions' article pages be a way to final prices from the last
   minutes. At one browser solve per article it is not.

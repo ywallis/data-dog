@@ -1,8 +1,8 @@
-"""Query API for agents. Read-only except for triggering scrapes.
+"""Query API for agents. Read-only except for triggering scrapes and controlling the watch loop.
 
 Run with ``data-dog serve``; interactive docs at ``/docs``, the schema at ``/openapi.json`` and a
-control plane for people at ``/dashboard`` (running and queued crawls, a trigger form, and the
-request log of this API).
+control plane for people at ``/dashboard`` (the watch loop, running and queued crawls, a trigger
+form, and the request log of this API).
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, or_, select
 from starlette.concurrency import run_in_threadpool
 
@@ -30,10 +30,12 @@ from ..db import (
     Listing,
     PriceObservation,
     ScrapeRun,
+    WatchConfigRow,
     get_session,
     init_db,
 )
 from ..scraper import Crawler, utcnow
+from ..scraper.watch import WatchConfig, Watcher
 
 log = logging.getLogger(__name__)
 
@@ -194,6 +196,52 @@ class EnrichmentsPage(BaseModel):
     items: list[EnrichmentOut]
 
 
+class WatchIn(BaseModel):
+    """Same options as ``data-dog watch``."""
+
+    slugs: list[str] = Field(min_length=1, description="category slugs, e.g. uhren-81990")
+    every: int = Field(3600, gt=0, description="seconds between refresh passes")
+    full_every: int = Field(86400, ge=0, description="seconds between full crawls (0 = always full); ignored with full_at")
+    closing_every: int = Field(600, ge=0, description="seconds between closing passes (0 = none)")
+    full_at: str | None = Field(None, description="HH:MM Zurich time for the daily full crawl")
+
+
+class WatchSlugOut(BaseModel):
+    slug: str
+    action: str  # full | refresh | closing
+    started_at: datetime
+    finished_at: datetime
+    run_id: int | None
+    error: str | None
+
+
+class WatchLogLine(BaseModel):
+    at: datetime
+    message: str
+
+
+class WatchOut(BaseModel):
+    """The watch loop this API process runs. ``data-dog watch`` in another process does not show
+    here, only its runs in ``/runs``."""
+
+    # last saved config; null until a watch was started once
+    config: WatchIn | None
+    # resumes when the API restarts
+    enabled: bool
+    # the loop thread is alive (it may still be finishing a pass after a stop)
+    running: bool
+    # idle | waiting for lock | full | refresh | closing | sleeping | stopping | stopped
+    activity: str
+    current_slug: str | None
+    started_at: datetime | None
+    sleeping_until: datetime | None
+    # the last Retry-After ricardo sent made the loop sleep until then
+    rate_limited_until: datetime | None
+    slugs: list[WatchSlugOut]
+    # newest first
+    log: list[WatchLogLine]
+
+
 class RequestOut(BaseModel):
     at: datetime
     method: str
@@ -335,6 +383,78 @@ def _run_crawl(job: JobOut) -> None:
         job.finished_at = utcnow()
 
 
+# ---------------------------------------------------------------- watch loop
+
+_watcher: Watcher | None = None
+_watch_thread: threading.Thread | None = None
+_watch_control = threading.Lock()  # start / stop / reconfigure one at a time
+
+
+def _watch_alive() -> bool:
+    return _watch_thread is not None and _watch_thread.is_alive()
+
+
+def _start_watch(config: WatchConfig) -> None:
+    """Start the loop, or hand a running one its new config. It shares the scrape lock, so a
+    pass never runs alongside a crawl or an enrichment of this process."""
+    global _watcher, _watch_thread
+    with _watch_control:
+        if _watcher is not None and _watch_alive() and not _watcher.stopping:
+            _watcher.reconfigure(config)
+            return
+        # a stopped loop that is still finishing its pass aborts at its next page; the new one
+        # waits for the scrape lock meanwhile
+        _watcher = Watcher(config, crawler=Crawler(), lock=_scrape_lock, echo=lambda msg: log.info("watch: %s", msg))
+        _watch_thread = threading.Thread(target=_watcher.run, name="watch", daemon=True)
+        _watch_thread.start()
+
+
+def _stop_watch() -> None:
+    with _watch_control:
+        if _watcher is not None:
+            _watcher.stop()
+
+
+def _save_watch(config: WatchConfig | None, enabled: bool) -> None:
+    with get_session() as s:
+        row = s.get(WatchConfigRow, 1)
+        if row is None:
+            if config is None:
+                return
+            row = WatchConfigRow(id=1)
+            s.add(row)
+        if config is not None:
+            row.slugs, row.every, row.full_every = list(config.slugs), config.every, config.full_every
+            row.closing_every, row.full_at = config.closing_every, config.full_at
+        row.enabled, row.updated_at = enabled, utcnow()
+
+
+def _load_watch() -> tuple[WatchConfig | None, bool]:
+    with get_session() as s:
+        row = s.get(WatchConfigRow, 1)
+        if row is None:
+            return None, False
+        return WatchConfig(slugs=list(row.slugs), every=row.every, full_every=row.full_every,
+                           closing_every=row.closing_every, full_at=row.full_at), row.enabled
+
+
+def _watch_out() -> WatchOut:
+    config, enabled = _load_watch()
+    w = _watcher
+    return WatchOut(
+        config=WatchIn(**vars(config)) if config else None,
+        enabled=enabled,
+        running=_watch_alive(),
+        activity=("stopping" if w.stopping and _watch_alive() else w.activity) if w else "stopped",
+        current_slug=w.current_slug if w else None,
+        started_at=w.started_at if w else None,
+        sleeping_until=w.sleeping_until if w else None,
+        rate_limited_until=w.rate_limited_until if w else None,
+        slugs=[WatchSlugOut(slug=k, **vars(v)) for k, v in w.last.items()] if w else [],
+        log=[WatchLogLine(at=at, message=m) for at, m in reversed(w.log)] if w else [],
+    )
+
+
 # ---------------------------------------------------------------- request log
 
 # not recorded: the dashboard page and the docs, and every call the dashboard makes (it polls
@@ -429,10 +549,14 @@ async def _lifespan(_: FastAPI):
     _resume_enrichments()  # recover rows a previous process left queued mid-backoff
     stop = threading.Event()
     threading.Thread(target=_resume_loop, args=(stop,), daemon=True).start()
+    config, enabled = _load_watch()
+    if config is not None and enabled:  # the dashboard started it before this restart
+        _start_watch(config)
     try:
         yield
     finally:
         stop.set()
+        _stop_watch()
 
 
 def create_app() -> FastAPI:
@@ -637,6 +761,36 @@ def create_app() -> FastAPI:
     def scrape_queue():
         """Crawls queued through ``POST /scrape`` since this API process started, newest first."""
         return list(reversed(_jobs))
+
+    @app.get("/watch", response_model=WatchOut)
+    def get_watch():
+        """The watch loop of this API process: config, what it does now, the last pass per
+        category and its recent log."""
+        return _watch_out()
+
+    @app.put("/watch", response_model=WatchOut)
+    def put_watch(body: WatchIn):
+        """Start the watch loop with this config, or change the config of the running one (it
+        applies at the next tick; a new category gets its first pass right away). The config is
+        saved, and the loop starts again when the API restarts. It shares the scrape lock with
+        ``POST /scrape`` and ``POST /enrich``, so nothing of this process hits ricardo in
+        parallel."""
+        config = WatchConfig(**body.model_dump())
+        try:
+            config.validate()
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        _save_watch(config, enabled=True)
+        _start_watch(config)
+        return _watch_out()
+
+    @app.delete("/watch", response_model=WatchOut)
+    def delete_watch():
+        """Stop the watch loop and keep it stopped after a restart. A pass in progress aborts
+        at its next page: its run is marked failed, and a full crawl can be resumed."""
+        _save_watch(None, enabled=False)
+        _stop_watch()
+        return _watch_out()
 
     @app.post("/enrich/{listing_id}", status_code=202)
     def trigger_enrich(listing_id: str, background: BackgroundTasks):

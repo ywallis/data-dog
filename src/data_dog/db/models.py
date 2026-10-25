@@ -6,6 +6,7 @@
                           whenever its bid / buy-now price or bid count changes.
 * ``scrape_runs``         one row per crawl of a category, for monitoring and staleness checks.
 * ``api_requests``        one row per HTTP request the API served, for the dashboard's traffic view.
+* ``watch_config``        the watch loop the API runs (one row), so it resumes after a restart.
 """
 
 from __future__ import annotations
@@ -183,3 +184,19 @@ class ApiRequest(Base):
     duration_ms: Mapped[float] = mapped_column(Float)
     client: Mapped[str | None] = mapped_column(String)
     user_agent: Mapped[str | None] = mapped_column(Text)
+
+
+class WatchConfigRow(Base):
+    """The watch loop started from the dashboard. One row (id 1); ``enabled`` is what makes
+    ``data-dog serve`` start it again after a restart. ``data-dog watch`` does not use it."""
+
+    __tablename__ = "watch_config"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    slugs: Mapped[list] = mapped_column(JSONType)
+    every: Mapped[int] = mapped_column(Integer)
+    full_every: Mapped[int] = mapped_column(Integer)
+    closing_every: Mapped[int] = mapped_column(Integer)
+    full_at: Mapped[str | None] = mapped_column(String)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)

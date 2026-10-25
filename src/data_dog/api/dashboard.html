@@ -87,7 +87,8 @@
   .bar > div { height: 100%; background: var(--accent); border-radius: 3px; }
   form.trigger { display: grid; gap: 10px; }
   label.field { display: grid; gap: 4px; font-size: 12px; color: var(--text-2); }
-  input[type=text], select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; width: 100%; }
+  label.field[hidden] { display: none; }
+  input[type=text], input[type=number], input[type=time], select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; width: 100%; }
   .modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
   .modes label { border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; cursor: pointer; font-size: 12px; color: var(--text-2); }
   .modes label b { display: block; color: var(--text); font-size: 13px; }
@@ -122,6 +123,18 @@
   form.inline { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
   form.inline input { max-width: 360px; }
   td.title { max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
+  .watch-form { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px; }
+  @media (max-width: 900px) { .watch-form { grid-template-columns: minmax(0, 1fr); } }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; min-height: 28px; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--border); border-radius: 999px; padding: 2px 4px 2px 10px; font-size: 12.5px; }
+  .chip button { border: 0; background: transparent; padding: 0 6px; color: var(--muted); font-size: 14px; line-height: 1; }
+  .row2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+  .add { display: flex; gap: 6px; }
+  .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .watch-status { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-bottom: 12px; }
+  .watch-status .facts { color: var(--text-2); font-size: 12.5px; }
+  pre.log { font-family: var(--mono); font-size: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; max-height: 260px; overflow: auto; margin: 0; white-space: pre-wrap; }
+  .tag { font-size: 11px; border: 1px solid var(--accent); color: var(--accent); border-radius: 4px; padding: 0 5px; }
   details summary { cursor: pointer; color: var(--text-2); font-size: 13px; margin: 6px 0; }
 </style>
 </head>
@@ -137,6 +150,46 @@
 </header>
 
 <main>
+  <section class="card" aria-labelledby="h-watch">
+    <h2 id="h-watch">Watch loop <span class="right" id="watch-badge"></span></h2>
+    <div class="watch-status" id="watch-status"><span class="muted">loading…</span></div>
+    <form id="watch-form" class="watch-form">
+      <div>
+        <label class="field" for="watch-add">Categories</label>
+        <div class="chips" id="watch-chips"></div>
+        <div class="add">
+          <input type="text" id="watch-add" list="slug-options" placeholder="add a category slug" autocomplete="off">
+          <button type="button" id="watch-add-btn">Add</button>
+        </div>
+      </div>
+      <div class="trigger" style="display:grid;gap:10px">
+        <div class="row2">
+          <label class="field">Refresh every (min)<input type="number" id="w-every" min="1" step="1" required></label>
+          <label class="field">Closing pass every (min, 0 = off)<input type="number" id="w-closing" min="0" step="1" required></label>
+        </div>
+        <div class="row2">
+          <label class="field">Full crawl
+            <select id="w-full-mode"><option value="at">daily at a fixed Zurich time</option><option value="every">every N hours</option></select>
+          </label>
+          <label class="field" id="w-full-at-wrap">Zurich time<input type="time" id="w-full-at"></label>
+          <label class="field" id="w-full-every-wrap" hidden>Hours (0 = every pass)<input type="number" id="w-full-every" min="0" step="1"></label>
+        </div>
+        <div class="actions">
+          <button class="primary" type="submit" id="watch-start">Start</button>
+          <button type="button" id="watch-stop">Stop</button>
+          <span id="watch-msg"></span>
+        </div>
+      </div>
+    </form>
+    <h3>Last pass per category</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Category</th><th>Pass</th><th>Finished</th><th class="num">Duration</th><th>Run</th><th>Error</th></tr></thead>
+      <tbody id="watch-slugs"></tbody>
+    </table></div>
+    <details id="watch-log-wrap"><summary>Log</summary><pre class="log" id="watch-log"></pre></details>
+    <p class="muted" style="font-size:12px;margin:10px 0 0">The loop runs inside this API process and starts again when it restarts. It shares one lock with the scrapes and enrichments below, so they wait for each other instead of hitting ricardo in parallel. Stop aborts a pass at its next page.</p>
+  </section>
+
   <div class="grid2">
     <section class="card" aria-labelledby="h-running">
       <h2 id="h-running">Scrapes in progress <span class="right muted" id="running-count"></span></h2>
@@ -254,7 +307,7 @@
 <script>
 "use strict";
 const POLL_MS = 5000;
-const state = { hours: 24, kind: "", enrichState: "", paused: false, errorsOnly: false, running: [] };
+const state = { hours: 24, kind: "", enrichState: "", paused: false, errorsOnly: false, running: [], jobs: [], watch: null, watchSlugs: [], watchDirty: false };
 const $ = (id) => document.getElementById(id);
 
 // Every call carries this header so the API leaves it out of its request log.
@@ -286,13 +339,20 @@ function badge(status, label) { return `<span class="badge ${esc(status)}">${esc
 
 // ------------------------------------------------------------------ scrapes
 
+// a running run this API process is responsible for: the watch loop's current pass or a queued job
+function ownRun(r) {
+  const w = state.watch;
+  return (w && w.running && w.current_slug === r.slug) || state.jobs.some((j) => j.state === "running" && j.slug === r.slug);
+}
+
 function runCard(r) {
   const started = parseTs(r.started_at), beat = parseTs(r.updated_at) || started;
   // only a full crawl has a meaningful denominator: ricardo's item count for the category
   const pct = r.kind === "full" && r.reported_total ? Math.min(100, 100 * r.items_seen / r.reported_total) : null;
   return `<div class="run">
     <div class="top"><span class="slug">${esc(r.slug)}</span><span class="kind">${esc(r.kind)}</span>
-      ${r.stale ? badge("stale", "stale") : badge("running")}<span class="muted">run #${r.id}</span></div>
+      ${r.stale ? badge("stale", "stale") : badge("running")}<span class="muted">run #${r.id}</span>
+      ${state.watch && state.watch.running && state.watch.current_slug === r.slug ? `<span class="tag">watch</span>` : ""}</div>
     <div class="facts">started ${esc(ago(started))} · ${n(r.pages_fetched)} pages · ${n(r.items_seen)} seen${r.reported_total ? " of ~" + n(r.reported_total) : ""}
       · ${n(r.items_new)} new · ${n(r.items_changed)} changed · last page ${esc(ago(beat))}</div>
     ${pct != null ? `<div class="bar" role="progressbar" aria-valuenow="${pct.toFixed(0)}" aria-valuemin="0" aria-valuemax="100"><div style="width:${pct.toFixed(1)}%"></div></div>` : ""}
@@ -301,6 +361,7 @@ function runCard(r) {
 
 async function loadScrapes() {
   const [running, jobs] = await Promise.all([api("/runs?status=running&limit=100"), api("/scrape/queue")]);
+  state.jobs = jobs;
   state.running = running.filter((r) => !r.stale);
   const stale = running.filter((r) => r.stale);
   $("running").innerHTML = state.running.length ? state.running.map(runCard).join("") : `<div class="empty">Nothing is running.</div>`;
@@ -357,11 +418,13 @@ $("slug").addEventListener("input", (e) => {
 
 async function trigger(slug, mode) {
   const msg = $("trigger-msg");
-  // POST /scrape serialises crawls inside this API process only. A watch loop in another
-  // process would crawl at the same time from the same IP, which is what gets it rate limited.
-  if (state.running.length) {
-    const names = state.running.map((r) => `${r.slug} (${r.kind})`).join(", ");
-    if (!confirm(`Already running: ${names}.\n\nIf that run comes from another process (data-dog watch), both will hit ricardo from this IP at the same time. Start anyway?`)) return;
+  // POST /scrape waits for the watch loop and the other jobs of this API process. A run from
+  // another process (data-dog watch in a terminal) would crawl at the same time from the same
+  // IP, which is what gets it rate limited.
+  const foreign = state.running.filter((r) => !ownRun(r));
+  if (foreign.length) {
+    const names = foreign.map((r) => `${r.slug} (${r.kind})`).join(", ");
+    if (!confirm(`Already running in another process: ${names}.\n\nBoth will hit ricardo from this IP at the same time. Start anyway?`)) return;
   }
   if (mode === "full" && !confirm(`A full crawl of ${slug} sends hundreds of requests and can take 25 minutes. Start it?`)) return;
   $("start").disabled = true;
@@ -383,6 +446,129 @@ $("trigger").addEventListener("submit", (e) => {
 $("quick").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-slug]");
   if (b) trigger(b.dataset.slug, b.dataset.mode);
+});
+
+// ------------------------------------------------------------------ watch loop
+
+const ACTIVITY = { "waiting for lock": "queued", full: "running", refresh: "running", closing: "running", sleeping: "done", idle: "done", stopping: "queued", stopped: "" };
+
+function every(sec) { return sec % 3600 === 0 ? `${sec / 3600} h` : `${Math.round(sec / 60)} min`; }
+
+function renderChips() {
+  $("watch-chips").innerHTML = state.watchSlugs.length ? state.watchSlugs.map((s) => `<span class="chip"><span>${esc(s)}</span>
+    <button type="button" data-remove="${esc(s)}" aria-label="Remove ${esc(s)}">×</button></span>`).join("")
+    : `<span class="muted" style="font-size:12.5px">No category yet.</span>`;
+}
+
+// The form shows the saved config until someone edits it; polling never overwrites an edit.
+function fillWatchForm(cfg) {
+  cfg = cfg || { slugs: [], every: 3600, full_every: 86400, closing_every: 600, full_at: "03:00" };
+  state.watchSlugs = [...cfg.slugs];
+  $("w-every").value = Math.round(cfg.every / 60);
+  $("w-closing").value = Math.round(cfg.closing_every / 60);
+  $("w-full-mode").value = cfg.full_at ? "at" : "every";
+  $("w-full-at").value = cfg.full_at || "03:00";
+  $("w-full-every").value = Math.round(cfg.full_every / 3600);
+  syncFullMode();
+  renderChips();
+  state.watchDirty = false;
+}
+
+function syncFullMode() {
+  const at = $("w-full-mode").value === "at";
+  $("w-full-at-wrap").hidden = !at;
+  $("w-full-every-wrap").hidden = at;
+}
+
+async function loadWatch() {
+  const w = await api("/watch");
+  const first = state.watch === null;
+  state.watch = w;
+  if (first || !state.watchDirty) fillWatchForm(w.config);
+  const label = w.running ? w.activity : w.enabled ? "stopped (enabled)" : "stopped";
+  $("watch-badge").innerHTML = badge(w.running ? ACTIVITY[w.activity] ?? "running" : "", label);
+  $("watch-start").textContent = w.running && w.activity !== "stopping" ? "Apply changes" : "Start";
+  $("watch-stop").disabled = !w.running || w.activity === "stopping";
+
+  const c = w.config, facts = [];
+  if (w.running) {
+    if (w.current_slug) facts.push(`${w.activity === "waiting for lock" ? "waiting for another job before" : "doing"} a pass of <b>${esc(w.current_slug)}</b>`);
+    if (w.sleeping_until) facts.push(`next tick ${esc(until(parseTs(w.sleeping_until)))}`);
+    if (w.rate_limited_until && parseTs(w.rate_limited_until) > Date.now()) facts.push(`<span class="status-4">rate limited, backing off until ${esc(parseTs(w.rate_limited_until).toLocaleTimeString())}</span>`);
+    facts.push(`running since ${esc(ago(parseTs(w.started_at)))}`);
+  }
+  if (c) facts.push(`refresh every ${every(c.every)} · full crawl ${c.full_at ? "daily at " + esc(c.full_at) : c.full_every ? "every " + every(c.full_every) : "every pass"} · closing ${c.closing_every ? "every " + every(c.closing_every) : "off"}`);
+  $("watch-status").innerHTML = `<span class="facts">${facts.join(" · ") || "Not started yet. Pick categories and press Start."}</span>`;
+
+  $("watch-slugs").innerHTML = (c ? c.slugs : []).map((slug) => {
+    const r = w.slugs.find((x) => x.slug === slug), now = w.running && w.current_slug === slug;
+    if (!r) return `<tr><td>${esc(slug)}</td><td colspan="5" class="muted">${now ? "first pass in progress" : "no pass yet"}</td></tr>`;
+    return `<tr><td>${esc(slug)}</td><td class="kind">${esc(r.action)}${now ? " · now " + esc(w.activity) : ""}</td>
+      <td>${r.error ? badge("failed", "failed") : badge("done", "done")} ${timeCell(r.finished_at)}</td>
+      <td class="num">${dur((parseTs(r.finished_at) - parseTs(r.started_at)) / 1000)}</td><td class="muted">${r.run_id ? "#" + r.run_id : "–"}</td>
+      <td class="err" title="${esc(r.error)}">${esc(r.error || "")}</td></tr>`;
+  }).join("") || `<tr><td colspan="6" class="empty">No category is watched.</td></tr>`;
+
+  $("watch-log").textContent = w.log.slice(0, 100).map((l) => `${parseTs(l.at).toLocaleTimeString()}  ${l.message}`).join("\n") || "Nothing logged yet.";
+}
+
+function addWatchSlug() {
+  const slug = $("watch-add").value.trim();
+  if (!slug) return;
+  if (!state.watchSlugs.includes(slug)) state.watchSlugs.push(slug);
+  $("watch-add").value = "";
+  state.watchDirty = true;
+  renderChips();
+}
+
+$("watch-add-btn").addEventListener("click", addWatchSlug);
+$("watch-add").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addWatchSlug(); } });
+$("watch-chips").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-remove]");
+  if (!b) return;
+  state.watchSlugs = state.watchSlugs.filter((s) => s !== b.dataset.remove);
+  state.watchDirty = true;
+  renderChips();
+});
+$("watch-form").addEventListener("input", () => { state.watchDirty = true; });
+$("w-full-mode").addEventListener("change", syncFullMode);
+
+$("watch-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const msg = $("watch-msg");
+  if (!state.watchSlugs.length) { msg.innerHTML = `<span class="status-4">Add at least one category.</span>`; return; }
+  const at = $("w-full-mode").value === "at";
+  const body = {
+    slugs: state.watchSlugs,
+    every: Math.round(+$("w-every").value * 60),
+    closing_every: Math.round(+$("w-closing").value * 60),
+    full_every: at ? 86400 : Math.round(+$("w-full-every").value * 3600),
+    full_at: at ? $("w-full-at").value || null : null,
+  };
+  const foreign = state.running.filter((r) => !ownRun(r));
+  if (!state.watch?.running && foreign.length && !confirm(`Already running in another process: ${foreign.map((r) => r.slug).join(", ")}.\n\nA watch loop there and here would both hit ricardo from this IP. Start anyway?`)) return;
+  $("watch-start").disabled = true;
+  try {
+    const w = await api("/watch", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    fillWatchForm(w.config);
+    msg.innerHTML = `<span class="muted">Saved.</span>`;
+    refreshAll();
+  } catch (err) {
+    msg.innerHTML = `<span class="status-5">${esc(err.message)}</span>`;
+  } finally {
+    $("watch-start").disabled = false;
+  }
+});
+
+$("watch-stop").addEventListener("click", async () => {
+  if (state.watch?.current_slug && !confirm(`A pass of ${state.watch.current_slug} is in progress. It stops at its next page and its run is marked failed. Stop?`)) return;
+  try {
+    await api("/watch", { method: "DELETE" });
+    $("watch-msg").innerHTML = `<span class="muted">Stopping.</span>`;
+    refreshAll();
+  } catch (err) {
+    $("watch-msg").innerHTML = `<span class="status-5">${esc(err.message)}</span>`;
+  }
 });
 
 // ------------------------------------------------------------------ enrichments
@@ -558,6 +744,7 @@ function showError(e) {
 
 async function refreshAll() {
   try {
+    await loadWatch();  // before loadScrapes, which marks the watch loop's run
     await Promise.all([loadHealth(), loadScrapes(), loadEnrichments(), loadRuns(), loadTraffic()]);
     $("live-dot").className = state.paused ? "dot off" : "dot";
     $("updated").textContent = "updated " + new Date().toLocaleTimeString();

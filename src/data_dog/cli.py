@@ -3,16 +3,11 @@
 from __future__ import annotations
 
 import logging
-import time
-from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
 
 import typer
 
 from .config import settings
 from .db import get_engine, init_db
-
-ZURICH = ZoneInfo("Europe/Zurich")
 
 app = typer.Typer(no_args_is_help=True, help="ricardo.ch category price scraper")
 
@@ -106,17 +101,6 @@ def set_floor(
     typer.echo(f"{slug}: closing floor {shown}")
 
 
-def last_full_slot(full_at: str, now: datetime) -> datetime:
-    """Latest moment at or before ``now`` (naive UTC) whose Zurich wall clock reads ``full_at``
-    (HH:MM), as naive UTC. A full crawl is due once none has started since then."""
-    hour, minute = (int(x) for x in full_at.split(":"))
-    local = now.replace(tzinfo=UTC).astimezone(ZURICH)
-    slot = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if slot > local:
-        slot -= timedelta(days=1)  # aware arithmetic keeps the wall clock across DST changes
-    return slot.astimezone(UTC).replace(tzinfo=None)
-
-
 @app.command()
 def watch(
     slugs: list[str],
@@ -129,62 +113,14 @@ def watch(
     once per FULL_EVERY seconds or daily at FULL_AT (needed to detect listings bought now or
     withdrawn), and in between a closing pass every CLOSING_EVERY seconds for listings above the
     price floor that are about to end (final prices)."""
-    from sqlalchemy import select
+    from .scraper.watch import WatchConfig, Watcher
 
-    from .db import Category, ScrapeRun, get_session
-    from .ricardo import RateLimitedError
-    from .scraper import Crawler, utcnow
-
-    if full_at is not None:
-        try:
-            last_full_slot(full_at, utcnow())
-        except ValueError:
-            raise typer.BadParameter(f"expected HH:MM, got {full_at!r}", param_hint="--full-at")
-
-    def full_is_due(slug: str) -> bool:
-        if full_at is None and full_every <= 0:
-            return True
-        with get_session() as session:
-            cat = session.scalars(select(Category).where(Category.slug == slug)).first()
-            if cat is None:
-                return True
-            last = session.scalars(
-                select(ScrapeRun.started_at)
-                .where(ScrapeRun.category_id == cat.id, ScrapeRun.status == "done", ScrapeRun.kind == "full")
-                .order_by(ScrapeRun.started_at.desc())
-            ).first()
-        if full_at is not None:
-            return last is None or last < last_full_slot(full_at, utcnow())
-        return last is None or last < utcnow() - timedelta(seconds=full_every)
-
-    crawler = Crawler(progress=typer.echo)
-    tick = closing_every if 0 < closing_every < every else every
-    # a closing pass must see everything that ends before the next tick, plus slack for a slow tick
-    closing_horizon = max(settings.closing_horizon, tick + 300)
-    last_pass = float("-inf")
-    while True:
-        started = time.monotonic()
-        penalty = 0.0
-        pass_due = started - last_pass >= every
-        for slug in slugs:
-            try:
-                # with --full-at the slot is checked every tick, so the crawl starts on time
-                if (pass_due or full_at is not None) and full_is_due(slug):
-                    crawler.crawl_category(slug)
-                elif pass_due:
-                    crawler.refresh_category(slug)
-                elif closing_every > 0:
-                    crawler.closing_pass(slug, horizon=closing_horizon)
-            except RateLimitedError as e:  # ricardo named a wait: back off the whole loop
-                penalty = max(penalty, e.retry_after)
-                typer.echo(f"{slug}: rate limited, {e}", err=True)
-            except Exception as e:  # keep the loop alive; the run row has the error
-                typer.echo(f"{slug}: FAILED {e}", err=True)
-        if pass_due:
-            last_pass = started
-        sleep = max(penalty, tick - (time.monotonic() - started), 0.0)
-        typer.echo(f"sleeping {sleep:.0f}s")
-        time.sleep(sleep)
+    config = WatchConfig(slugs=slugs, every=every, full_every=full_every, closing_every=closing_every, full_at=full_at)
+    try:
+        config.validate()
+    except ValueError as e:
+        raise typer.BadParameter(str(e))
+    Watcher(config, echo=typer.echo).run()
 
 
 @app.command()
@@ -285,7 +221,8 @@ def copy_sqlite(
 
 @app.command()
 def serve(host: str = "127.0.0.1", port: int = 8000, reload: bool = False):
-    """Start the query API (docs at /docs)."""
+    """Start the query API (docs at /docs) and the control plane (/dashboard). A watch loop
+    started from the dashboard runs inside this process and resumes when it restarts."""
     import uvicorn
 
     uvicorn.run("data_dog.api:app", host=host, port=port, reload=reload)

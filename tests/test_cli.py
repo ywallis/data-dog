@@ -2,7 +2,7 @@ from datetime import datetime
 
 import pytest
 
-from data_dog.cli import last_full_slot
+from data_dog.scraper.watch import last_full_slot
 
 
 def test_last_full_slot_is_the_latest_zurich_wall_clock_match():

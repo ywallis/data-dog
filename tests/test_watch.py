@@ -1,0 +1,155 @@
+"""The watch loop, and starting, monitoring and stopping it through the API."""
+
+import importlib
+import threading
+import time
+
+from fastapi.testclient import TestClient
+
+from data_dog.ricardo.client import RateLimitedError
+from data_dog.scraper.watch import WatchConfig, Watcher
+
+
+class FakeCrawler:
+    """Records passes; never touches the network or the scrape_runs table."""
+
+    def __init__(self, fail: dict[str, Exception] | None = None):
+        self.calls: list[tuple[str, str]] = []
+        self.fail = fail or {}
+        self.progress = print
+
+    def _do(self, action, slug):
+        self.calls.append((action, slug))
+        self.progress(f"{slug}: {action}")
+        if slug in self.fail:
+            raise self.fail[slug]
+        return len(self.calls)
+
+    def crawl_category(self, slug):
+        return self._do("full", slug)
+
+    def refresh_category(self, slug):
+        return self._do("refresh", slug)
+
+    def closing_pass(self, slug, horizon=None):
+        return self._do("closing", slug)
+
+
+def run_ticks(watcher: Watcher, ticks: int) -> None:
+    """Run the loop in a thread and stop it once it has started sleeping ``ticks`` times."""
+    t = threading.Thread(target=watcher.run, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 5
+    while sum(m.startswith("sleeping") for _, m in watcher.log) < ticks and time.monotonic() < deadline:
+        time.sleep(0.01)
+        if watcher.activity == "sleeping":
+            watcher._wake.set()  # skip the sleep: the next tick starts at once
+    watcher.stop()
+    t.join(5)
+    assert not t.is_alive()
+
+
+def test_first_tick_crawls_unknown_categories_then_closing_passes(tmp_db):
+    crawler = FakeCrawler()
+    w = Watcher(WatchConfig(slugs=["a-1", "b-2"], every=3600, closing_every=600), crawler=crawler)
+    run_ticks(w, 2)
+    # never crawled, so a full crawl is due; the next tick is within the hour: closing passes
+    assert crawler.calls[:4] == [("full", "a-1"), ("full", "b-2"), ("closing", "a-1"), ("closing", "b-2")]
+    assert w.last["a-1"].action in ("full", "closing") and w.last["a-1"].error is None
+    assert w.activity == "stopped"
+
+
+def test_a_failing_category_does_not_stop_the_others_and_a_rate_limit_backs_off(tmp_db):
+    crawler = FakeCrawler(fail={"a-1": RuntimeError("boom"), "b-2": RateLimitedError("https://www.ricardo.ch/de/c/b-2/", 429, 900)})
+    w = Watcher(WatchConfig(slugs=["a-1", "b-2", "c-3"], closing_every=0), crawler=crawler)
+    run_ticks(w, 1)
+    assert [s for _, s in crawler.calls[:3]] == ["a-1", "b-2", "c-3"]
+    assert w.last["a-1"].error == "RuntimeError: boom"
+    assert w.rate_limited_until is not None
+    assert any("rate limited" in m for _, m in w.log)
+
+
+def test_stop_aborts_a_pass_at_its_next_progress_message(tmp_db):
+    crawler = FakeCrawler()
+    w = Watcher(WatchConfig(slugs=["a-1", "b-2"]), crawler=crawler)
+    crawler.crawl_category = lambda slug: (w.stop(), crawler.progress("page 10"))  # stop arrives mid-pass
+    w.run()
+    assert "a-1" in w.last and "watch stopped" in w.last["a-1"].error
+    assert "b-2" not in w.last
+
+
+def test_adding_a_category_runs_its_pass_right_away(tmp_db):
+    crawler = FakeCrawler()
+    w = Watcher(WatchConfig(slugs=["a-1"], every=3600, closing_every=600), crawler=crawler)
+    t = threading.Thread(target=w.run, daemon=True)
+    t.start()
+    wait_for(lambda: w.activity == "sleeping")
+    w.reconfigure(WatchConfig(slugs=["a-1", "b-2"], every=3600, closing_every=600))
+    wait_for(lambda: "b-2" in w.last)
+    w.stop()
+    t.join(5)
+    # without the forced pass the new category would only get closing passes until the next hour
+    assert crawler.calls[:3] == [("full", "a-1"), ("full", "a-1"), ("full", "b-2")]
+
+
+def _api(monkeypatch):
+    from data_dog.api import create_app
+
+    app_module = importlib.import_module("data_dog.api.app")
+    crawler = FakeCrawler()
+    monkeypatch.setattr(app_module, "Crawler", lambda: crawler)
+    monkeypatch.setattr(app_module, "_watcher", None)
+    monkeypatch.setattr(app_module, "_watch_thread", None)
+    return app_module, crawler, create_app()
+
+
+def wait_for(cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not cond() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert cond()
+
+
+def test_watch_is_started_monitored_and_stopped_through_the_api(tmp_db, monkeypatch):
+    app_module, crawler, app = _api(monkeypatch)
+    api = TestClient(app)
+    assert api.get("/watch").json()["config"] is None
+
+    assert api.put("/watch", json={"slugs": []}).status_code == 422
+    assert api.put("/watch", json={"slugs": ["a-1"], "full_at": "25:00"}).status_code == 422
+
+    r = api.put("/watch", json={"slugs": ["a-1"], "every": 3600, "closing_every": 600, "full_at": "03:00"})
+    assert r.status_code == 200 and r.json()["enabled"] and r.json()["config"]["full_at"] == "03:00"
+    wait_for(lambda: api.get("/watch").json()["activity"] == "sleeping")
+    w = api.get("/watch").json()
+    assert w["running"] and w["sleeping_until"] is not None
+    assert [(s["slug"], s["action"]) for s in w["slugs"]] == [("a-1", "full")]
+    assert any(line["message"] == "a-1: full" for line in w["log"])
+
+    # a change goes to the running loop instead of a second one
+    thread = app_module._watch_thread
+    api.put("/watch", json={"slugs": ["a-1", "b-2"]})
+    assert app_module._watch_thread is thread
+    wait_for(lambda: any(s["slug"] == "b-2" for s in api.get("/watch").json()["slugs"]))
+
+    w = api.delete("/watch").json()
+    assert not w["enabled"]
+    thread.join(5)
+    w = api.get("/watch").json()
+    assert not w["running"] and w["activity"] == "stopped" and w["config"]["slugs"] == ["a-1", "b-2"]
+
+
+def test_an_enabled_watch_starts_again_with_the_api(tmp_db, monkeypatch):
+    app_module, crawler, app = _api(monkeypatch)
+    app_module._save_watch(WatchConfig(slugs=["a-1"]), enabled=True)
+    with TestClient(app) as api:  # the context manager runs the lifespan
+        wait_for(lambda: ("full", "a-1") in crawler.calls)
+        assert api.get("/watch").json()["running"]
+    app_module._watch_thread.join(5)  # shutdown stopped it
+    assert not app_module._watch_thread.is_alive()
+
+    app_module._save_watch(None, enabled=False)
+    monkeypatch.setattr(app_module, "_watcher", None)
+    monkeypatch.setattr(app_module, "_watch_thread", None)
+    with TestClient(app) as api:
+        assert not api.get("/watch").json()["running"]
