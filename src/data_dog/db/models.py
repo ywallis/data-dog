@@ -2,6 +2,8 @@
 
 * ``categories``          the ricardo category tree, with the item counts ricardo reports.
 * ``listings``            current state of every listing we have seen (one row per ricardo id).
+* ``listing_details``     free-form details agents and users add to a listing, checked against the
+                          ``detail_schema`` of its category when one applies.
 * ``price_observations``  append-only history; a row is written when a listing is first seen and
                           whenever its bid / buy-now price or bid count changes.
 * ``scrape_runs``         one row per crawl of a category, for monitoring and staleness checks.
@@ -51,6 +53,9 @@ class Category(Base):
     children_known: Mapped[bool] = mapped_column(Boolean, default=False)
     # closing pass floor in CHF for this category; NULL means settings.outcome_price_floor
     outcome_price_floor: Mapped[float | None] = mapped_column(Float)
+    # JSON Schema that listing details must match in this category and its subtree, unless a
+    # closer category has its own; NULL means details here are not checked
+    detail_schema: Mapped[dict | bool | None] = mapped_column(JSONType)
 
 
 class Listing(Base):
@@ -114,6 +119,7 @@ class Listing(Base):
     enrich_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
 
     observations: Mapped[list[PriceObservation]] = relationship(back_populates="listing", cascade="all, delete-orphan")
+    details: Mapped[list[ListingDetail]] = relationship(back_populates="listing", cascade="all, delete-orphan")
 
     @classmethod
     def in_categories(cls, category_ids: set[int]):
@@ -126,6 +132,24 @@ class Listing(Base):
 
 
 Index("ix_listings_category_status", Listing.category_id, Listing.status)
+
+
+class ListingDetail(Base):
+    """One set of details an agent or a user added to a listing. Rows are never merged: a later
+    entry by the same author sits next to the earlier one, so nobody overwrites anybody."""
+
+    __tablename__ = "listing_details"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    listing_id: Mapped[str] = mapped_column(ForeignKey("listings.id", ondelete="CASCADE"), index=True)
+    # who wrote it, e.g. an agent name or a user handle; free text, not authenticated
+    author: Mapped[str] = mapped_column(String)
+    data: Mapped[dict] = mapped_column(JSONType)
+    # category whose detail_schema checked ``data`` at write time; NULL when no schema applied
+    schema_category_id: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+    listing: Mapped[Listing] = relationship(back_populates="details")
 
 
 class PriceObservation(Base):

@@ -1,4 +1,5 @@
-"""Query API for agents. Read-only except for triggering scrapes and controlling the watch loop.
+"""Query API for agents. Read-only except for triggering scrapes, controlling the watch loop and
+adding details to listings.
 
 Run with ``data-dog serve``; interactive docs at ``/docs``, the schema at ``/openapi.json`` and a
 control plane for people at ``/dashboard`` (the watch loop, running and queued crawls, a trigger
@@ -15,11 +16,16 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+from pydantic import BaseModel, Field, StringConstraints
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012
 from sqlalchemy import delete, func, or_, select
 from starlette.concurrency import run_in_threadpool
 
@@ -28,6 +34,7 @@ from ..db import (
     ApiRequest,
     Category,
     Listing,
+    ListingDetail,
     PriceObservation,
     ScrapeRun,
     WatchConfigRow,
@@ -93,6 +100,32 @@ class ListingDetailOut(ListingOut):
     enriched_at: datetime | None
     enrich_error: str | None
     enrich_retry_at: datetime | None
+
+
+class DetailIn(BaseModel):
+    author: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
+        description="who adds the details, e.g. an agent name or a user handle; surrounding whitespace is removed")
+    data: dict = Field(description="free-form JSON object; checked against the category's detail schema when one applies")
+
+
+class DetailOut(BaseModel):
+    id: int
+    listing_id: str
+    author: str
+    data: dict
+    # category whose detail_schema checked data when it was written; null when none applied
+    schema_category_id: int | None
+    created_at: datetime
+
+
+class DetailSchemaOut(BaseModel):
+    """The detail schema that applies to a category: its own, or the closest ancestor's."""
+
+    category_id: int
+    # category that defines the schema; null when neither it nor an ancestor has one
+    defined_by: int | None
+    # true accepts any object and false none, as in JSON Schema
+    detail_schema: dict | bool | None
 
 
 class ListingsPage(BaseModel):
@@ -330,6 +363,77 @@ def _subtree_ids(session, root_id: int) -> set[int]:
         frontier = [r for r in rows if r not in ids]
         ids.update(frontier)
     return ids
+
+
+def _schema_from(session, category_id: int | None) -> tuple[int | None, dict | None]:
+    """The closest category, from ``category_id`` up to its root, that has a detail schema."""
+    seen = set()
+    while category_id is not None and category_id not in seen:
+        seen.add(category_id)
+        c = session.get(Category, category_id)
+        if c is None:
+            break
+        if c.detail_schema is not None:
+            return c.id, c.detail_schema
+        category_id = c.parent_id
+    return None, None
+
+
+def _validator(schema: dict | bool) -> Draft202012Validator:
+    """Checks ``format`` too. The empty registry keeps every $ref inside the schema: without it,
+    jsonschema fetches an http(s) $ref from this server on every check."""
+    return Draft202012Validator(schema, registry=Registry(), format_checker=Draft202012Validator.FORMAT_CHECKER)
+
+
+def _error(path, message: str) -> dict:
+    return {"path": "/".join(map(str, path)), "message": message}
+
+
+# keywords whose values are data, not subschemas, so a "$ref" key in them is not a reference
+_DATA_KEYWORDS = {"const", "enum", "default", "examples"}
+
+
+def _schema_errors(schema: dict | bool) -> list[dict]:
+    """What makes a detail schema unusable: a broken structure, or a $ref that does not resolve
+    inside the schema. Empty when it is fine."""
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as e:
+        return [_error(e.path, e.message)]
+    if isinstance(schema, bool):
+        return []
+    resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
+    errors = []
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                try:
+                    resolver.lookup(ref)
+                except Unresolvable:
+                    errors.append(_error(path, f"$ref {ref!r} does not resolve inside the schema"))
+            for k, v in node.items():
+                if k not in _DATA_KEYWORDS:
+                    walk(v, [*path, k])
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                walk(v, [*path, i])
+
+    walk(schema, [])
+    return errors
+
+
+def _listing_schema(session, row: Listing) -> tuple[int | None, dict | None]:
+    """Search tree first, because it matches what is watched and does not depend on how a seller
+    filed the listing; the filed category's tree when the search tree has no schema."""
+    found = _schema_from(session, row.source_category_id)
+    return found if found[0] is not None else _schema_from(session, row.category_id)
+
+
+def _detail_out(d: ListingDetail) -> DetailOut:
+    return DetailOut(id=d.id, listing_id=d.listing_id, author=d.author, data=d.data,
+                     schema_category_id=d.schema_category_id, created_at=d.created_at)
 
 
 def _run_out(r: ScrapeRun, now: datetime) -> RunOut:
@@ -628,6 +732,42 @@ def create_app() -> FastAPI:
                 raise HTTPException(404, "unknown category")
             return _category_out(c)
 
+    @app.get("/categories/{category_id}/detail-schema", response_model=DetailSchemaOut)
+    def get_detail_schema(category_id: int):
+        """The JSON Schema that details of listings in this category must match, inherited from
+        the closest ancestor that defines one. Agents read it to learn which fields to fill."""
+        with get_session() as s:
+            if s.get(Category, category_id) is None:
+                raise HTTPException(404, "unknown category")
+            defined_by, schema = _schema_from(s, category_id)
+            return DetailSchemaOut(category_id=category_id, defined_by=defined_by, detail_schema=schema)
+
+    @app.put("/categories/{category_id}/detail-schema", response_model=DetailSchemaOut)
+    def put_detail_schema(category_id: int, schema: dict | bool = Body(description="a JSON Schema (draft 2020-12)")):
+        """Set the detail schema of this category and of its subtree, except where a closer
+        category has its own. Details stored before are not checked again. ``format`` is
+        enforced, and a ``$ref`` must point inside the schema."""
+        if errors := _schema_errors(schema):
+            raise HTTPException(422, {"message": "invalid JSON Schema", "errors": errors})
+        with get_session() as s:
+            c = s.get(Category, category_id)
+            if c is None:
+                raise HTTPException(404, "unknown category")
+            c.detail_schema = schema
+        return DetailSchemaOut(category_id=category_id, defined_by=category_id, detail_schema=schema)
+
+    @app.delete("/categories/{category_id}/detail-schema", response_model=DetailSchemaOut)
+    def delete_detail_schema(category_id: int):
+        """Remove this category's own detail schema; an ancestor's then applies, if any."""
+        with get_session() as s:
+            c = s.get(Category, category_id)
+            if c is None:
+                raise HTTPException(404, "unknown category")
+            c.detail_schema = None
+            s.flush()
+            defined_by, schema = _schema_from(s, category_id)
+            return DetailSchemaOut(category_id=category_id, defined_by=defined_by, detail_schema=schema)
+
     @app.get("/categories/{category_id}/stats", response_model=CategoryStats)
     def category_stats(
         category_id: int,
@@ -740,6 +880,54 @@ def create_app() -> FastAPI:
                 select(PriceObservation).where(PriceObservation.listing_id == listing_id).order_by(PriceObservation.observed_at)
             ).all()
             return [ObservationOut(observed_at=r.observed_at, bid_price=r.bid_price, buy_now_price=r.buy_now_price, bids_count=r.bids_count) for r in rows]
+
+    @app.get("/listings/{listing_id}/details", response_model=list[DetailOut])
+    def list_details(listing_id: str, author: str | None = None):
+        """Details agents and users added to this listing, oldest first."""
+        with get_session() as s:
+            if s.get(Listing, listing_id) is None:
+                raise HTTPException(404, "unknown listing")
+            stmt = select(ListingDetail).where(ListingDetail.listing_id == listing_id)
+            if author:
+                stmt = stmt.where(ListingDetail.author == author)
+            return [_detail_out(d) for d in s.scalars(stmt.order_by(ListingDetail.created_at, ListingDetail.id))]
+
+    @app.post("/listings/{listing_id}/details", response_model=DetailOut, status_code=201)
+    def add_detail(listing_id: str, body: DetailIn):
+        """Add details to a listing. When the listing's category has a detail schema (see
+        ``GET /categories/{id}/detail-schema``), ``data`` must match it, else the request fails
+        with 422 and every violation. Without a schema any JSON object is accepted."""
+        with get_session() as s:
+            row = s.get(Listing, listing_id)
+            if row is None:
+                raise HTTPException(404, "unknown listing")
+            schema_category_id, schema = _listing_schema(s, row)
+            if schema is not None:
+                try:
+                    errors = [_error(e.path, e.message) for e in sorted(
+                        _validator(schema).iter_errors(body.data), key=lambda e: [str(p) for p in e.path])]
+                except Unresolvable as e:  # a schema stored before PUT checked references
+                    errors = [_error([], f"the detail schema has a $ref that does not resolve: {e}")]
+                if errors:
+                    raise HTTPException(422, {
+                        "message": "data does not match the detail schema",
+                        "schema_category_id": schema_category_id,
+                        "errors": errors,
+                    })
+            d = ListingDetail(listing_id=listing_id, author=body.author, data=body.data,
+                              schema_category_id=schema_category_id, created_at=utcnow())
+            s.add(d)
+            s.flush()
+            return _detail_out(d)
+
+    @app.delete("/listings/{listing_id}/details/{detail_id}", status_code=204)
+    def delete_detail(listing_id: str, detail_id: int):
+        """Remove one entry, e.g. a wrong one an agent added."""
+        with get_session() as s:
+            d = s.get(ListingDetail, detail_id)
+            if d is None or d.listing_id != listing_id:
+                raise HTTPException(404, "unknown detail")
+            s.delete(d)
 
     @app.post("/scrape/{slug}", status_code=202)
     def trigger_scrape(

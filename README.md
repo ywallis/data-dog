@@ -28,6 +28,11 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 | `GET /listings/{id}` | one listing, plus `description_html`, `images` and `attributes` once enriched (null before), and the `enrich_state` / `enriched_at` / `enrich_error` / `enrich_retry_at` lifecycle |
 | `GET /listings/{id}/history` | price observations over time |
 | `GET /categories` | search categories (`q`, `parent_id`, `scraped_only`) |
+| `GET /listings/{id}/details` | details agents and users added to the listing, oldest first, filter by `author` |
+| `POST /listings/{id}/details` | add details: `{"author": ..., "data": {...}}`; `data` is any JSON object, and it must match the listing's detail schema when one applies (422 with every violation otherwise); entries are never merged, so nobody overwrites another author |
+| `DELETE /listings/{id}/details/{detail_id}` | remove one entry |
+| `GET /categories/{id}/detail-schema` | the JSON Schema that details in this category must match, its own or the closest ancestor's (`defined_by`); null when none applies |
+| `PUT /categories/{id}/detail-schema`, `DELETE ...` | set or remove a category's own detail schema (draft 2020-12); it applies to the subtree unless a closer category has one; stored details are not checked again |
 | `GET /categories/{id}/stats` | count / min / max / mean / median of current prices, split auction vs buy-now |
 | `POST /scrape/{slug}` | queue a crawl (one runs at a time); `mode=refresh` for the cheap incremental pass, `mode=closing` for the final-price pass |
 | `POST /enrich/{id}` | queue one article-page fetch for a crawled listing (one job at a time, tens of seconds), storing its description, images and attributes; sets `enrich_state=queued`, then `done` or `failed`; a rate limit or challenge retries with exponential backoff (`DATADOG_ENRICH_RETRIES`, default 3), and a row left queued by a restart is re-queued by a background sweep (`DATADOG_ENRICH_POLL`); 404 if the listing is unknown |
@@ -52,6 +57,21 @@ the API process, so they wait for each other. `data-dog watch` in a terminal is 
 and does not take that lock: a crawl started from the dashboard while it runs hits ricardo from
 the same IP in parallel, so the page asks first. Run the watch loop in one of the two places only.
 The watch config lives in the `watch_config` table (one row); `data-dog watch` ignores it.
+
+A listing's detail schema comes from its search tree first: `source_category_id` and its
+ancestors. When none of them has a schema, it comes from `category_id` and its ancestors. The
+search tree matches what is watched, and sellers often file items in unrelated categories. Each
+stored entry records the category whose schema checked it in `schema_category_id`. The check
+enforces `format` (for example `date` and `date-time`). A `$ref` must point inside the schema, and
+the server never fetches a remote one. A rejected schema or rejected data gets a 422 with
+`detail.message` and `detail.errors`, a list of `path` and `message`. On Postgres, JSONB does not
+keep the key order of objects, so do not read meaning into the order of `properties` or of `data`.
+Example, ask for a reference number on every watch:
+
+```
+PUT /categories/81990/detail-schema
+{"type": "object", "properties": {"reference": {"type": "string"}}, "required": ["reference"]}
+```
 
 `current_price` is the running bid for auctions and the fixed price otherwise. All prices are CHF.
 
