@@ -55,7 +55,7 @@ class Category(Base):
     outcome_price_floor: Mapped[float | None] = mapped_column(Float)
     # JSON Schema that listing details must match in this category and its subtree, unless a
     # closer category has its own; NULL means details here are not checked
-    detail_schema: Mapped[dict | None] = mapped_column(JSONType)
+    detail_schema: Mapped[dict | bool | None] = mapped_column(JSONType)
 
 
 class Listing(Base):

@@ -83,5 +83,76 @@ def test_search_tree_schema_comes_before_filed_tree(api):
 
 def test_invalid_schema_is_rejected(api):
     r = api.put("/categories/1/detail-schema", json={"type": "not-a-type"})
-    assert r.status_code == 422 and "invalid JSON Schema" in r.json()["detail"]
+    assert r.status_code == 422 and r.json()["detail"]["message"] == "invalid JSON Schema"
     assert api.put("/categories/404/detail-schema", json={}).status_code == 404
+
+
+def test_unresolvable_ref_is_rejected_and_never_fetched(api):
+    for ref in ("#/$defs/missing", "https://example.com/schema.json"):
+        r = api.put("/categories/1/detail-schema", json={"properties": {"x": {"$ref": ref}}})
+        assert r.status_code == 422, ref
+        assert r.json()["detail"]["errors"][0]["path"] == "properties/x"
+    # a local ref works, and a "$ref" key inside data keywords is data, not a reference
+    ok = {"$defs": {"ref": {"type": "string"}}, "properties": {"reference": {"$ref": "#/$defs/ref"}},
+          "examples": [{"$ref": "nowhere"}]}
+    assert api.put("/categories/1/detail-schema", json=ok).status_code == 200
+    assert api.post("/listings/b/details", json={"author": "x", "data": {"reference": 1}}).status_code == 422
+
+
+def test_schema_stored_with_a_bad_ref_fails_with_422(api):
+    from data_dog.db import Category, get_session
+
+    with get_session() as s:  # e.g. written before the PUT checked references
+        s.get(Category, 1).detail_schema = {"$ref": "https://example.com/schema.json"}
+    r = api.post("/listings/b/details", json={"author": "x", "data": {}})
+    assert r.status_code == 422 and "does not resolve" in r.json()["detail"]["errors"][0]["message"]
+
+
+def test_format_and_boolean_schemas(api):
+    api.put("/categories/1/detail-schema", json={"properties": {"d": {"format": "date"}, "t": {"format": "date-time"}}})
+    assert api.post("/listings/b/details", json={"author": "x", "data": {"d": "not a date"}}).status_code == 422
+    assert api.post("/listings/b/details", json={"author": "x", "data": {"t": "yesterday"}}).status_code == 422
+    ok = api.post("/listings/b/details", json={"author": "x", "data": {"d": "2026-11-25", "t": "2026-11-25T10:00:00Z"}})
+    assert ok.status_code == 201
+
+    assert api.put("/categories/1/detail-schema", json=False).json()["detail_schema"] is False
+    assert api.post("/listings/b/details", json={"author": "x", "data": {}}).status_code == 422
+    api.put("/categories/1/detail-schema", json=True)
+    assert api.post("/listings/b/details", json={"author": "x", "data": {}}).status_code == 201
+
+
+def test_author_is_trimmed(api):
+    assert api.post("/listings/b/details", json={"author": "   ", "data": {}}).status_code == 422
+    assert api.post("/listings/b/details", json={"author": " yann ", "data": {}}).json()["author"] == "yann"
+
+
+def test_deleting_a_listing_deletes_its_details(api):
+    from sqlalchemy import func, select
+
+    from data_dog.db import Listing, ListingDetail, get_session
+
+    api.post("/listings/b/details", json={"author": "x", "data": {}})
+    with get_session() as s:
+        s.delete(s.get(Listing, "b"))
+    with get_session() as s:
+        assert s.scalar(select(func.count()).select_from(ListingDetail)) == 0
+
+
+def test_migration_adds_detail_schema_to_an_existing_database(tmp_path):
+    from sqlalchemy import create_engine, inspect, text
+
+    from data_dog.db import session as dbs
+
+    path = tmp_path / "old.db"
+    old = create_engine(f"sqlite:///{path}")
+    with old.begin() as c:  # categories as it was before detail_schema
+        c.execute(text("CREATE TABLE categories (id INTEGER PRIMARY KEY, name VARCHAR, slug VARCHAR, parent_id INTEGER)"))
+    old.dispose()
+    dbs.reset_engine()
+    try:
+        dbs.init_db(path)
+        insp = inspect(dbs.get_engine())
+        assert "detail_schema" in {c["name"] for c in insp.get_columns("categories")}
+        assert insp.has_table("listing_details")
+    finally:
+        dbs.reset_engine()

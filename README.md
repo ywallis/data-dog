@@ -61,8 +61,12 @@ The watch config lives in the `watch_config` table (one row); `data-dog watch` i
 A listing's detail schema comes from its search tree first: `source_category_id` and its
 ancestors. When none of them has a schema, it comes from `category_id` and its ancestors. The
 search tree matches what is watched, and sellers often file items in unrelated categories. Each
-stored entry records the category whose schema checked it in `schema_category_id`. Example, ask
-for a reference number on every watch:
+stored entry records the category whose schema checked it in `schema_category_id`. The check
+enforces `format` (for example `date` and `date-time`). A `$ref` must point inside the schema, and
+the server never fetches a remote one. A rejected schema or rejected data gets a 422 with
+`detail.message` and `detail.errors`, a list of `path` and `message`. On Postgres, JSONB does not
+keep the key order of objects, so do not read meaning into the order of `properties` or of `data`.
+Example, ask for a reference number on every watch:
 
 ```
 PUT /categories/81990/detail-schema

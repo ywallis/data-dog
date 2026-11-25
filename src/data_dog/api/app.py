@@ -16,13 +16,16 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012
 from sqlalchemy import delete, func, or_, select
 from starlette.concurrency import run_in_threadpool
 
@@ -100,7 +103,8 @@ class ListingDetailOut(ListingOut):
 
 
 class DetailIn(BaseModel):
-    author: str = Field(min_length=1, description="who adds the details, e.g. an agent name or a user handle")
+    author: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
+        description="who adds the details, e.g. an agent name or a user handle; surrounding whitespace is removed")
     data: dict = Field(description="free-form JSON object; checked against the category's detail schema when one applies")
 
 
@@ -120,7 +124,8 @@ class DetailSchemaOut(BaseModel):
     category_id: int
     # category that defines the schema; null when neither it nor an ancestor has one
     defined_by: int | None
-    detail_schema: dict | None
+    # true accepts any object and false none, as in JSON Schema
+    detail_schema: dict | bool | None
 
 
 class ListingsPage(BaseModel):
@@ -372,6 +377,51 @@ def _schema_from(session, category_id: int | None) -> tuple[int | None, dict | N
             return c.id, c.detail_schema
         category_id = c.parent_id
     return None, None
+
+
+def _validator(schema: dict | bool) -> Draft202012Validator:
+    """Checks ``format`` too. The empty registry keeps every $ref inside the schema: without it,
+    jsonschema fetches an http(s) $ref from this server on every check."""
+    return Draft202012Validator(schema, registry=Registry(), format_checker=Draft202012Validator.FORMAT_CHECKER)
+
+
+def _error(path, message: str) -> dict:
+    return {"path": "/".join(map(str, path)), "message": message}
+
+
+# keywords whose values are data, not subschemas, so a "$ref" key in them is not a reference
+_DATA_KEYWORDS = {"const", "enum", "default", "examples"}
+
+
+def _schema_errors(schema: dict | bool) -> list[dict]:
+    """What makes a detail schema unusable: a broken structure, or a $ref that does not resolve
+    inside the schema. Empty when it is fine."""
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as e:
+        return [_error(e.path, e.message)]
+    if isinstance(schema, bool):
+        return []
+    resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
+    errors = []
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                try:
+                    resolver.lookup(ref)
+                except Unresolvable:
+                    errors.append(_error(path, f"$ref {ref!r} does not resolve inside the schema"))
+            for k, v in node.items():
+                if k not in _DATA_KEYWORDS:
+                    walk(v, [*path, k])
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                walk(v, [*path, i])
+
+    walk(schema, [])
+    return errors
 
 
 def _listing_schema(session, row: Listing) -> tuple[int | None, dict | None]:
@@ -693,13 +743,12 @@ def create_app() -> FastAPI:
             return DetailSchemaOut(category_id=category_id, defined_by=defined_by, detail_schema=schema)
 
     @app.put("/categories/{category_id}/detail-schema", response_model=DetailSchemaOut)
-    def put_detail_schema(category_id: int, schema: dict = Body(description="a JSON Schema (draft 2020-12)")):
+    def put_detail_schema(category_id: int, schema: dict | bool = Body(description="a JSON Schema (draft 2020-12)")):
         """Set the detail schema of this category and of its subtree, except where a closer
-        category has its own. Details stored before are not checked again."""
-        try:
-            Draft202012Validator.check_schema(schema)
-        except SchemaError as e:
-            raise HTTPException(422, f"invalid JSON Schema: {e.message}")
+        category has its own. Details stored before are not checked again. ``format`` is
+        enforced, and a ``$ref`` must point inside the schema."""
+        if errors := _schema_errors(schema):
+            raise HTTPException(422, {"message": "invalid JSON Schema", "errors": errors})
         with get_session() as s:
             c = s.get(Category, category_id)
             if c is None:
@@ -854,12 +903,16 @@ def create_app() -> FastAPI:
                 raise HTTPException(404, "unknown listing")
             schema_category_id, schema = _listing_schema(s, row)
             if schema is not None:
-                errors = sorted(Draft202012Validator(schema).iter_errors(body.data), key=lambda e: [str(p) for p in e.path])
+                try:
+                    errors = [_error(e.path, e.message) for e in sorted(
+                        _validator(schema).iter_errors(body.data), key=lambda e: [str(p) for p in e.path])]
+                except Unresolvable as e:  # a schema stored before PUT checked references
+                    errors = [_error([], f"the detail schema has a $ref that does not resolve: {e}")]
                 if errors:
                     raise HTTPException(422, {
                         "message": "data does not match the detail schema",
                         "schema_category_id": schema_category_id,
-                        "errors": [{"path": "/".join(map(str, e.path)), "message": e.message} for e in errors],
+                        "errors": errors,
                     })
             d = ListingDetail(listing_id=listing_id, author=body.author, data=body.data,
                               schema_category_id=schema_category_id, created_at=utcnow())
