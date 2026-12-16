@@ -124,6 +124,18 @@ def watch(
 
 
 @app.command()
+def reapply_offers():
+    """Verify the outcome of closed listings from the offer state an earlier article fetch stored.
+    Makes no request. Use it after a rule change, or for listings enriched before they closed."""
+    from .db import get_session
+    from .scraper.crawler import reapply_stored_offer_states
+
+    with get_session() as session:
+        n = reapply_stored_offer_states(session)
+    typer.echo(f"{n} outcomes verified from stored offer states")
+
+
+@app.command()
 def article(article_id: str):
     """Fetch one article page and print its title. Article pages sit behind a Turnstile
     challenge, so a challenged call costs one solve in a real Chrome (tens of seconds); a spot

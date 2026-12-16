@@ -184,18 +184,21 @@ Above 1000 CHF the watched categories lose about 50 buy-now listings a day, and 
 allows 48 verifications a day at most. So some verifications expire on busy days. Raise the floor
 when the `failed` count grows. Set `DATADOG_VERIFY=false` to stop queueing verifications.
 
-A fetched article page replaces the inferred outcome of a `gone` listing, or of an `ended`
-listing without an auction, and sets `outcome_source=verified`:
+A fetched article page replaces the inferred outcome of every `ended` or `gone` listing, from a
+verification or from an enrichment by hand, and sets `outcome_source=verified`:
 
 * `DELETED` gives `withdrawn` and no final price.
-* `CLOSED` with at least one unit sold gives `sold` at the buy-now price.
+* `CLOSED` with at least one unit sold gives `sold`. An ended auction keeps the last bid seen as
+  its final price, or none when the crawler saw no bid. Every other sale gets the buy-now price.
 * `CLOSED` with no unit sold gives `withdrawn` for a `gone` listing and `unsold` for an `ended` one.
 * `PUBLISHED` leaves the outcome as it is. A crawl missed the listing twice.
 
-`outcome_at` then becomes the time the offer closed. An ended auction keeps the outcome its bids
-gave. The page does not show the price of an accepted price offer, so a sale through a price
-offer reports the buy-now price. Every outcome stored before verification existed has
-`outcome_source=inferred`.
+`outcome_at` then becomes the time the offer closed. The page does not show the price of an
+accepted price offer, so a sale through a price offer reports the buy-now price. Every outcome
+stored before verification existed has `outcome_source=inferred`.
+
+`data-dog serve` applies these rules at startup to the offer states already stored, with no
+request. `data-dog reapply-offers` does the same on demand.
 
 Not worth it: the `RSC: 1` request header returns the bare server-component stream (270 KB
 instead of 910 KB, same data, parseable by `find_srp_data` directly) but wall time is the

@@ -197,6 +197,34 @@ def test_article_page_raises_and_drops_clearance_when_rejected(monkeypatch):
     assert client._clearance is None  # a rejected cookie is not carried around
 
 
+def test_article_page_rejects_a_rendered_challenge_and_replays_clearance(monkeypatch):
+    session = FakeSession([CHALLENGE, FakeResponse(200, "article")])
+    client = _client_with_session(monkeypatch, session)
+    monkeypatch.setattr(client, "_new_session", lambda: session)
+    monkeypatch.setattr(
+        "data_dog.ricardo.client.solve_clearance",
+        lambda url, **kw: Clearance(
+            cookie="cf-cookie", user_agent="UA/1.0", page_html="<title>Just a moment...</title>"
+        ),
+    )
+    assert client.fetch_article_page("42") == "article"
+
+
+def test_article_page_accepts_rendered_page_without_cookie_without_poisoning_session(monkeypatch):
+    session = FakeSession([CHALLENGE])
+    client = _client_with_session(monkeypatch, session)
+    monkeypatch.setattr(client, "_new_session", lambda: session)
+    monkeypatch.setattr(
+        "data_dog.ricardo.client.solve_clearance",
+        lambda url, **kw: Clearance(cookie="", user_agent="UA/1.0", page_html="<html>article</html>"),
+    )
+    assert client.fetch_article_page("42") == "<html>article</html>"
+    fresh = RicardoClient(min_interval=0)
+    fresh._clearance = client._clearance
+    fresh_session = fresh._new_session()
+    assert fresh_session.cookies.get("cf_clearance") is None  # no empty cookie in the session
+
+
 class FakeTab:
     """Serves one scripted ``(title, readyState)`` per poll and records how it was captured."""
 
@@ -240,3 +268,120 @@ def test_await_page_waits_for_document_to_finish_parsing(monkeypatch):
     assert tab.content_calls == 1              # captured exactly once, after readyState passed
     assert tab.ready_at_capture == "complete"  # never captured while the document was still loading
     assert tab.i == 2                          # it did not trust the first (loading) poll
+
+
+class FakeCookieBrowser:
+    def __init__(self, cookies=()):
+        self.cookies = self
+        self._cookies = list(cookies)
+
+    async def get_all(self):
+        class C:
+            def __init__(self, name, value):
+                self.name, self.value = name, value
+
+        return [C("cf_clearance", c) for c in self._cookies]
+
+
+def test_await_result_accepts_rendered_article_without_cookie(monkeypatch):
+    import asyncio
+
+    from data_dog.ricardo import clearance
+
+    async def _no_click(_):
+        return False
+
+    monkeypatch.setattr(clearance, "_click_checkbox", _no_click)
+    tab = FakeTab([("Tudor Black Bay", "complete")])
+    cookie, html = asyncio.run(clearance._await_result(FakeCookieBrowser(), tab, 5))
+    assert cookie == "" and html == "<html>article</html>"
+
+
+def test_await_result_rejects_challenge_html_and_returns_cookie_after_timeout(monkeypatch):
+    import asyncio
+
+    from data_dog.ricardo import clearance
+
+    async def _noop(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(clearance, "_click_checkbox", _noop)
+    monkeypatch.setattr(clearance.asyncio, "sleep", _noop)
+    now = [0.0]
+
+    def monotonic():
+        now[0] += 1.0
+        return now[0]
+
+    monkeypatch.setattr(clearance.time, "monotonic", monotonic)
+    tab = FakeTab([("Ricardo", "complete")], content="<html>Just a moment...</html>")
+    cookie, html = asyncio.run(clearance._await_result(FakeCookieBrowser(["cookie"]), tab, 2))
+    assert cookie == "cookie" and html is None
+
+
+class FakeSolveTab:
+    def __init__(self):
+        self.user_agent = None
+        self.language = None
+        self.navigated = []
+
+    async def evaluate(self, expr):
+        if expr == "navigator.userAgent":
+            return "Mozilla/5.0 HeadlessChrome/130.0 Safari/537.36"
+        if expr == "document.title":
+            return "Tudor Black Bay"
+        if expr == "document.readyState":
+            return "complete"
+        raise AssertionError(expr)
+
+    async def set_user_agent(self, user_agent=None, accept_language=None):
+        self.user_agent, self.language = user_agent, accept_language
+
+    async def send(self, cmd):
+        self.navigated.append(cmd)
+        return (None, None, None, None)
+
+    async def get_content(self):
+        return "<html>article</html>"
+
+
+class FakeSolveBrowser:
+    def __init__(self):
+        self.tab = FakeSolveTab()
+        self.main_tab = self.tab
+        self.cookies = FakeCookieBrowser()
+        self.stopped = False
+        self.got = False
+
+    async def get(self, *a, **kw):
+        self.got = True
+        return self.tab
+
+    async def stop(self):
+        self.stopped = True
+
+
+class FakeUc:
+    def __init__(self, browser):
+        self.browser = browser
+        self.started = []
+
+    async def start(self, **kw):
+        self.started.append(kw)
+        return self.browser
+
+
+def test_solve_sets_user_agent_and_navigates_the_same_tab(monkeypatch):
+    import asyncio
+
+    from data_dog.ricardo import clearance
+
+    browser = FakeSolveBrowser()
+    uc = FakeUc(browser)
+    got = asyncio.run(clearance._solve(uc, "https://example/a/1/", 5))
+    assert got.user_agent == "Mozilla/5.0 Chrome/130.0 Safari/537.36"
+    assert got.page_html == "<html>article</html>"
+    assert browser.tab.user_agent == got.user_agent
+    assert browser.tab.language == "de-CH,de;q=0.9,en;q=0.5"
+    assert len(browser.tab.navigated) == 1  # same tab, not a second browser.get() tab
+    assert not browser.got and browser.stopped
