@@ -59,6 +59,8 @@ class CategoryOut(BaseModel):
     last_scraped_at: datetime | None
     # closing pass floor in CHF; the global default when the category has none of its own
     outcome_price_floor: float
+    # false when outcome_price_floor is the global default (DATADOG_OUTCOME_PRICE_FLOOR)
+    own_floor: bool
     url: str
 
 
@@ -373,7 +375,8 @@ def _listing_detail_out(row: Listing) -> ListingDetailOut:
 def _category_out(c: Category) -> CategoryOut:
     return CategoryOut(id=c.id, name=c.name, slug=c.slug, parent_id=c.parent_id, item_count=c.item_count,
                        last_scraped_at=c.last_scraped_at, url=f"https://www.ricardo.ch/de/c/{c.slug}/",
-                       outcome_price_floor=settings.outcome_price_floor if c.outcome_price_floor is None else c.outcome_price_floor)
+                       outcome_price_floor=settings.outcome_price_floor if c.outcome_price_floor is None else c.outcome_price_floor,
+                       own_floor=c.outcome_price_floor is not None)
 
 
 def _subtree_ids(session, root_id: int) -> set[int]:
@@ -822,6 +825,27 @@ def create_app() -> FastAPI:
             s.flush()
             defined_by, schema = _schema_from(s, category_id)
             return DetailSchemaOut(category_id=category_id, defined_by=defined_by, detail_schema=schema)
+
+    @app.put("/categories/{category_id}/floor", response_model=CategoryOut)
+    def put_floor(category_id: int, floor: float = Body(ge=0, description="closing pass price floor in CHF")):
+        """Set this category's closing pass price floor. The watch loop uses it from its next
+        closing pass on."""
+        with get_session() as s:
+            c = s.get(Category, category_id)
+            if c is None:
+                raise HTTPException(404, "unknown category")
+            c.outcome_price_floor = floor
+            return _category_out(c)
+
+    @app.delete("/categories/{category_id}/floor", response_model=CategoryOut)
+    def delete_floor(category_id: int):
+        """Remove this category's own floor; the global default then applies."""
+        with get_session() as s:
+            c = s.get(Category, category_id)
+            if c is None:
+                raise HTTPException(404, "unknown category")
+            c.outcome_price_floor = None
+            return _category_out(c)
 
     @app.get("/categories/{category_id}/stats", response_model=CategoryStats)
     def category_stats(
