@@ -576,6 +576,38 @@ def test_enrich_listing_gives_up_and_marks_failed(tmp_db, article_html, monkeypa
         assert row.enriched_at is None
 
 
+def test_enrich_listing_retries_a_transient_network_error(tmp_db, article_html, monkeypatch):
+    from curl_cffi.requests import RequestsError
+
+    from data_dog import config
+    from data_dog.db import Listing, get_session
+    from data_dog.ricardo import parse_article_html
+
+    detail = parse_article_html(article_html)
+    _listing_row(detail)
+    monkeypatch.setattr(config.settings, "enrich_retries", 1)
+    monkeypatch.setattr(config.settings, "enrich_backoff", 1.0)
+    sleeps = []
+    monkeypatch.setattr("data_dog.scraper.crawler.time.sleep", sleeps.append)
+
+    class FlakyNetworkClient:
+        def __init__(self):
+            self.calls = 0
+
+        def fetch_article_detail(self, article_id):
+            self.calls += 1
+            if self.calls == 1:
+                raise RequestsError("connection reset")
+            return detail
+
+    client = FlakyNetworkClient()
+    Crawler(client=client, progress=lambda m: None).enrich_listing(detail.id)
+    assert client.calls == 2 and sleeps == [1.0]
+    with get_session() as s:
+        row = s.get(Listing, detail.id)
+        assert row.enrich_state == "done" and row.enriched_at is not None
+
+
 def test_enrich_listing_does_not_retry_a_terminal_error(tmp_db, article_html, monkeypatch):
     from data_dog import config
     from data_dog.db import Listing, get_session

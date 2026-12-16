@@ -25,6 +25,9 @@ from dataclasses import dataclass
 log = logging.getLogger(__name__)
 
 _ACCEPT_LANGUAGE = "de-CH,de;q=0.9,en;q=0.5"
+_CHALLENGE_MARKER = "check the box below"
+_POLL_INTERVAL = 0.5
+_CLICK_INTERVAL = 5.0
 
 
 class ClearanceError(RuntimeError):
@@ -36,17 +39,29 @@ class Clearance:
     """The ``cf_clearance`` cookie value, the user agent Cloudflare bound it to, and the HTML
     the solving browser rendered after the solve (the challenge reloads the original page).
     ``page_html`` is None when the page never came back; it is the reliable payload, because
-    ricardo currently re-challenges the next navigation even with a fresh clearance."""
+    ricardo currently re-challenges the next navigation even with a fresh clearance. ``cookie``
+    is empty when the page rendered without an observable clearance cookie; the caller must
+    still accept the rendered page."""
 
     cookie: str
     user_agent: str
     page_html: str | None = None
 
 
+def is_challenge_html(html: str | None) -> bool:
+    """Whether ``html`` is a Cloudflare / ricardo challenge page rather than an article."""
+    if not html:
+        return False
+    return any(
+        marker in html
+        for marker in ("Just a moment", "Ricardo Captcha", _CHALLENGE_MARKER)
+    )
+
+
 def solve_clearance(url: str, *, timeout_s: float = 60.0) -> Clearance:
     """Open ``url`` in the system Chrome, click the Turnstile checkbox if challenged, and
-    return the resulting clearance. Raises ``ClearanceError`` when no ``cf_clearance`` cookie
-    shows up within ``timeout_s`` seconds."""
+    return the resulting clearance. Raises ``ClearanceError`` when neither a ``cf_clearance``
+    cookie nor the article page shows up within ``timeout_s`` seconds."""
     try:
         import zendriver as uc
     except ImportError as e:  # heavy dependency, imported only when a solve is really needed
@@ -66,14 +81,34 @@ async def _solve(uc, url: str, timeout_s: float) -> Clearance:
         tab = browser.main_tab or await browser.get("about:blank", new_tab=True)
         user_agent = await _headed_user_agent(tab)
         await tab.set_user_agent(user_agent=user_agent, accept_language=_ACCEPT_LANGUAGE)
-        tab = await browser.get(url)
-        await _click_checkbox(tab)
-        cookie = await _await_clearance(browser, tab, timeout_s)
-        page_html = await _await_page(tab)
+        await _navigate(tab, url)
+        cookie, page_html = await _await_result(browser, tab, timeout_s)
     finally:
-        await browser.stop()
-    log.info("got cf_clearance (user agent %s)", user_agent)
+        try:
+            await browser.stop()
+        except Exception as e:  # a cleanup error must not mask the solve result
+            log.debug("could not stop the browser cleanly: %s", e)
+    log.info(
+        "solved the challenge (cookie %s, article page %s, user agent %s)",
+        "yes" if cookie else "no",
+        "yes" if page_html is not None else "no",
+        user_agent,
+    )
     return Clearance(cookie=cookie, user_agent=user_agent, page_html=page_html)
+
+
+async def _navigate(tab, url: str) -> None:
+    """Start the navigation on the same tab that carries the user-agent override. Unlike
+    ``browser.get`` this does not depend on a target-info event arriving within 10 seconds, and
+    it fails fast on a CDP navigation error instead of waiting on an unrelated tab."""
+    from zendriver import cdp
+
+    try:
+        result = await tab.send(cdp.page.navigate(url))
+    except Exception as e:
+        raise ClearanceError(f"could not open {url}: {e}") from e
+    if isinstance(result, tuple) and len(result) > 2 and result[2]:
+        raise ClearanceError(f"could not open {url}: {result[2]}")
 
 
 async def _headed_user_agent(tab) -> str:
@@ -86,26 +121,29 @@ async def _headed_user_agent(tab) -> str:
     return user_agent.replace("Headless", "")
 
 
-_CHALLENGE_MARKER = "check the box below"
-
-
-async def _click_checkbox(tab) -> None:
+async def _click_checkbox(tab) -> bool:
     """Click the "Verify you are human" checkbox when the challenge page is showing. The
     reliable anchor is the "check the box below" line, which is English in every locale: click
     the checkbox at the measured widget box when that is available, otherwise at the fixed
     offset below that line where the widget renders it. A click that lands while the widget is
-    still initialising is dropped, so callers must re-click until one takes."""
-    marker = await _find_marker(tab)
-    if marker is None:
-        return  # no challenge page: nothing to click
-    box = await _widget_box(tab, timeout_s=5)
+    still initialising is dropped, so callers re-click until one takes. Returns whether a click
+    was attempted."""
+    box = await _widget_box(tab, timeout_s=3)
     if box is not None:
         await _click_at(tab, box.x + 28, box.y + box.height / 2)
-        return
-    box = await _position(marker)
-    if box is None:
-        raise ClearanceError("turnstile widget not found on the challenge page")
-    await _click_at(tab, box.x + 21, box.y + 77)
+        return True
+    marker = await _find_marker(tab)
+    if marker is None:
+        return False  # no challenge page: nothing to click
+    box = await _widget_box(tab, timeout_s=2)
+    if box is not None:
+        await _click_at(tab, box.x + 28, box.y + box.height / 2)
+        return True
+    pos = await _position(marker)
+    if pos is None:
+        return False  # the page is mid-reload; the caller re-clicks
+    await _click_at(tab, pos.x + 21, pos.y + 77)
+    return True
 
 
 async def _find_marker(tab):
@@ -114,7 +152,7 @@ async def _find_marker(tab):
     raises TimeoutError when the text never appears, which is the normal case on a page that
     was not challenged at all."""
     try:
-        return await tab.find(_CHALLENGE_MARKER, timeout=5)
+        return await tab.find(_CHALLENGE_MARKER, timeout=2)
     except Exception as e:  # TimeoutError, or a connection blip mid-reload
         log.debug("challenge marker not found: %s", e)
         return None
@@ -186,52 +224,107 @@ async def _position(element):
         return None
 
 
+async def _read_cookie(browser) -> str | None:
+    """Return the value of the ``cf_clearance`` cookie, or None when it is not set yet."""
+    try:
+        for cookie in await browser.cookies.get_all():
+            if cookie.name == "cf_clearance" and cookie.value:
+                return cookie.value
+    except Exception as e:  # cookies unreadable mid-navigation
+        log.debug("could not read cookies: %s", e)
+    return None
+
+
+def _is_challenge_title(title: str) -> bool:
+    title = title.lower()
+    return "moment" in title or "captcha" in title
+
+
+async def _article_page(tab) -> str | None:
+    """The rendered article HTML, or None while the page is a challenge, still loading, or
+    mid-navigation. The title is readable from ``<head>`` long before the streamed body
+    finishes, while the article sits deep in that body, so wait for ``readyState`` to pass
+    ``loading`` first and also reject challenge HTML that carries a non-challenge title."""
+    try:
+        title = await tab.evaluate("document.title")
+        ready = await tab.evaluate("document.readyState")
+    except Exception:  # mid-navigation, title or readyState not readable yet
+        return None
+    if not isinstance(title, str) or not title or ready not in ("interactive", "complete"):
+        return None
+    if _is_challenge_title(title):
+        return None
+    try:
+        html = await tab.get_content()
+    except Exception:  # content detached during a challenge reload
+        return None
+    if not isinstance(html, str) or not html or is_challenge_html(html):
+        return None
+    return html
+
+
+async def _await_result(browser, tab, timeout_s: float) -> tuple[str, str | None]:
+    """Wait until the article page renders, or a clearance cookie appears, while re-clicking
+    the Turnstile widget periodically. Returns ``(cookie, page_html)``: ``page_html`` is the
+    article once it renders; if only the cookie ever appears, ``page_html`` is None so the
+    caller can replay the cookie with curl_cffi. Raises ``ClearanceError`` when neither shows
+    up in time."""
+    deadline = time.monotonic() + timeout_s
+    next_click = 0.0
+    cookie = ""
+    while time.monotonic() < deadline:
+        cookie = await _read_cookie(browser) or cookie
+        page = await _article_page(tab)
+        if page is not None:
+            return cookie, page
+        if time.monotonic() >= next_click:
+            try:
+                await _click_checkbox(tab)
+            except Exception as e:  # the frame detaches while the solved page navigates
+                log.debug("turnstile click failed: %s", e)
+            next_click = time.monotonic() + _CLICK_INTERVAL
+        await asyncio.sleep(_POLL_INTERVAL)
+    if cookie:
+        return cookie, None
+    raise ClearanceError(f"no cf_clearance cookie or article page within {timeout_s:.0f}s")
+
+
 async def _await_clearance(browser, tab, timeout_s: float) -> str:
-    """Poll for the ``cf_clearance`` cookie, re-clicking the widget every 10 seconds: a click
+    """Poll for the ``cf_clearance`` cookie, re-clicking the widget every few seconds: a click
     that lands while the widget is still initialising is dropped, and the widget can take tens
     of seconds to become clickable."""
     deadline = time.monotonic() + timeout_s
-    next_click = time.monotonic() + 10
+    next_click = time.monotonic() + _CLICK_INTERVAL
     while time.monotonic() < deadline:
-        for cookie in await browser.cookies.get_all():
-            if cookie.name == "cf_clearance":
-                return cookie.value
+        cookie = await _read_cookie(browser)
+        if cookie:
+            return cookie
         if time.monotonic() >= next_click:
-            next_click = time.monotonic() + 10
+            next_click = time.monotonic() + _CLICK_INTERVAL
             try:
                 await _click_checkbox(tab)
             except Exception as e:  # the frame detaches while the solved page navigates
                 log.debug("turnstile re-click failed: %s", e)
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(_POLL_INTERVAL)
     raise ClearanceError(f"no cf_clearance cookie within {timeout_s:.0f}s")
 
 
 async def _await_page(tab, timeout_s: float = 45.0) -> str | None:
     """Capture the article the challenge reloads after the solve. The reload can itself be
     challenged (observed 2026-09-29: clearance issued, reloaded page challenged again), so
-    re-click the widget every 10 seconds while the page stays on the challenge. The title is in
-    ``<head>`` and reads long before the streamed body finishes, while ``__NEXT_DATA__`` sits deep
-    in that body, so capturing on the title alone returns the blob truncated mid-string; wait for
-    ``readyState`` to pass ``loading`` first. Returns None when the article never shows (the caller
-    can still try replaying the cookie)."""
+    re-click the widget while the page stays on the challenge. Returns None when the article
+    never shows (the caller can still try replaying the cookie)."""
     deadline = time.monotonic() + timeout_s
-    next_click = time.monotonic() + 10
+    next_click = time.monotonic() + _CLICK_INTERVAL
     while time.monotonic() < deadline:
-        try:
-            title = await tab.evaluate("document.title")
-            ready = await tab.evaluate("document.readyState")
-            if isinstance(title, str) and title and ready in ("interactive", "complete"):
-                title = title.lower()
-                if "moment" not in title and "captcha" not in title:
-                    return await tab.get_content()
-        except Exception:  # mid-navigation, title or content not readable yet
-            await asyncio.sleep(0.5)
-            continue
+        page = await _article_page(tab)
+        if page is not None:
+            return page
         if time.monotonic() >= next_click:
-            next_click = time.monotonic() + 10
+            next_click = time.monotonic() + _CLICK_INTERVAL
             try:
                 await _click_checkbox(tab)
             except Exception as e:
                 log.debug("turnstile re-click failed: %s", e)
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(_POLL_INTERVAL)
     return None

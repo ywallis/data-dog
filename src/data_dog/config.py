@@ -66,7 +66,8 @@ class Settings(BaseSettings):
     outcome_price_floor: float = 500.0
     closing_horizon: float = 15 * 60
     # Article pages need a Cloudflare Turnstile solve in a real Chrome (see ricardo/clearance.py);
-    # give up when no cf_clearance cookie shows up within this many seconds.
+    # give up when neither a cf_clearance cookie nor the rendered article shows up within this
+    # many seconds.
     clearance_timeout: float = 60.0
     # An enrich that hits a Cloudflare challenge or rate limit retries instead of failing at once:
     # enrich_retries extra attempts, waiting enrich_backoff seconds after the first, doubling each

@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 from curl_cffi import requests
 
 from ..config import settings
-from .clearance import Clearance, solve_clearance
+from .clearance import Clearance, is_challenge_html, solve_clearance
 from .models import ArticleDetail, SrpPage
 from .parser import ParseError, parse_article_html, parse_srp_html
 
@@ -62,9 +62,10 @@ class RicardoClient:
     def _new_session(self) -> requests.Session:
         headers = {"Accept-Language": f"{self.locale}-CH,{self.locale};q=0.9,en;q=0.5"}
         cookies: dict[str, str] = {}
-        if self._clearance is not None:
+        if self._clearance is not None and self._clearance.cookie:
             # cf_clearance is bound to the user agent the solving browser used, and Cloudflare
-            # fingerprints the header order, so both go in at construction time.
+            # fingerprints the header order, so both go in at construction time. A solve that
+            # returned the rendered article without a cookie must not poison the session.
             headers["User-Agent"] = self._clearance.user_agent
             cookies["cf_clearance"] = self._clearance.cookie
         return requests.Session(impersonate=self._impersonate, headers=headers, cookies=cookies)
@@ -129,7 +130,7 @@ class RicardoClient:
                     return r.text
                 if r.status_code == 404:
                     raise FileNotFoundError(url)
-                challenged = "Just a moment" in r.text or "Ricardo Captcha" in r.text
+                challenged = is_challenge_html(r.text)
                 if challenged:
                     last_exc = ChallengeError(f"{r.status_code} challenge on {url}")
                     if fail_fast_on_challenge:
@@ -180,7 +181,7 @@ class RicardoClient:
             pass
         log.info("article page challenged, solving the turnstile in a real chrome")
         clearance = self._solve_clearance(url)
-        if clearance.page_html is not None and "Ricardo Captcha" not in clearance.page_html:
+        if clearance.page_html and not is_challenge_html(clearance.page_html):
             return clearance.page_html
         try:
             return self.get(url, fail_fast_on_challenge=True)
@@ -208,7 +209,7 @@ class RicardoClient:
         try:
             return parse_srp_html(html, slug=slug, page=page)
         except ParseError as e:
-            if "Just a moment" in html or "Ricardo Captcha" in html:
+            if is_challenge_html(html):
                 raise ChallengeError(url) from e
             raise
 

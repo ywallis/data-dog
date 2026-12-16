@@ -48,7 +48,8 @@ article page tells which. A full crawl that flags such a listing ``gone`` and fi
 them one at a time, spaced by ``verify_interval``. ``store_article_detail`` then replaces the
 inferred outcome with the page's (``outcome_source`` ``verified``): ``DELETED`` is ``withdrawn``,
 ``CLOSED`` with units sold is ``sold`` and with none is ``withdrawn`` (gone) or ``unsold``
-(ended), and ``outcome_at`` becomes the moment the offer closed.
+(ended), and ``outcome_at`` becomes the moment the offer closed. The same applies to any closed
+listing enriched by hand, ended auctions included.
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ import time
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 
+from curl_cffi.requests import RequestsError
 from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.orm import Session
 
@@ -71,9 +73,10 @@ from ..ricardo.client import RateLimitedError
 
 log = logging.getLogger(__name__)
 
-# an article fetch that fails with one of these can succeed later once the IP rests; anything
-# else (a parse error, a layout change) will fail again, so it is not retried
-_RETRYABLE_ENRICH = (ChallengeError, RateLimitedError, ClearanceError)
+# an article fetch that fails with one of these can succeed later once the IP rests or a
+# network blip passes; anything else (a parse error, a layout change) will fail again, so it
+# is not retried
+_RETRYABLE_ENRICH = (ChallengeError, RateLimitedError, ClearanceError, RequestsError)
 
 ProgressFn = Callable[[str], None]
 
@@ -119,27 +122,51 @@ def _gone_values() -> dict:
     }
 
 
-def apply_verified_outcome(row: Listing, detail: ArticleDetail) -> bool:
-    """Replace a closed listing's inferred outcome with what its article page says. Applies to
-    listings that vanished early (``gone``) and to ended listings without an auction; an ended
-    auction keeps the outcome its bids gave. Returns whether the outcome was set."""
-    if row.status == "active" or (row.status == "ended" and row.has_auction):
+def apply_verified_outcome(row: Listing, status: str | None, sold_quantity: int | None,
+                           closed_at: datetime | None = None) -> bool:
+    """Replace a closed listing's inferred outcome with what its article page says (``status``
+    and ``sold_quantity`` from the offer). An active listing keeps no outcome. ``closed_at``
+    becomes ``outcome_at`` when given. Returns whether the outcome was set.
+
+    The final price of a sale is the buy-now price, except for an ended auction: it sold at its
+    last bid, and the page does not give that in a known unit, so the last bid seen stays (or
+    none, when the crawler never saw a bid)."""
+    if row.status not in ("ended", "gone"):
         return False
-    closed_at = _naive_utc(detail.closed_at)
-    if detail.status == "DELETED":
+    if status == "DELETED":
         outcome, price = "withdrawn", None
-    elif detail.status == "CLOSED" and detail.sold_quantity is not None:
-        if detail.sold_quantity > 0:
-            outcome, price = "sold", row.buy_now_price
-        else:
+    elif status == "CLOSED" and sold_quantity is not None:
+        if sold_quantity == 0:
             outcome, price = ("withdrawn" if row.status == "gone" else "unsold"), None
+        elif row.status == "ended" and row.has_auction:
+            outcome, price = "sold", (row.final_price if row.outcome == "sold" else None)
+        else:
+            outcome, price = "sold", row.buy_now_price
     else:  # still PUBLISHED (a crawl missed it twice), or a closed page without quantities
         return False
     row.outcome = outcome
     row.final_price = price
-    row.outcome_at = closed_at or row.outcome_at
+    row.outcome_at = _naive_utc(closed_at) or row.outcome_at
     row.outcome_source = "verified"
     return True
+
+
+def reapply_stored_offer_states(session: Session) -> int:
+    """Verify the outcome of closed listings whose stored offer state (from an earlier article
+    fetch) was never applied: fetched before the listing closed, or before a rule covered it. No
+    request is made. Returns the number of outcomes set."""
+    rows = session.scalars(select(Listing).where(
+        Listing.status.in_(("ended", "gone")),
+        Listing.article_status.in_(("CLOSED", "DELETED")),
+        or_(Listing.outcome_source.is_(None), Listing.outcome_source != "verified"),
+    )).all()
+    done = 0
+    for row in rows:
+        sold = None
+        if row.initial_quantity is not None and row.remaining_quantity is not None:
+            sold = max(0, row.initial_quantity - row.remaining_quantity)
+        done += apply_verified_outcome(row, row.article_status, sold)
+    return done
 
 
 class Crawler:
@@ -280,7 +307,7 @@ class Crawler:
         row.article_status = detail.status
         row.initial_quantity = detail.initial_quantity
         row.remaining_quantity = detail.remaining_quantity
-        apply_verified_outcome(row, detail)
+        apply_verified_outcome(row, detail.status, detail.sold_quantity, detail.closed_at)
         self.set_enrich_state(session, detail.id, "done")
         return True
 
