@@ -404,8 +404,18 @@ def test_closing_pass_fetches_only_expensive_listings_ending_soon(tmp_db, catego
     client.calls = 0
     crawler.closing_pass("agrar-forst-bauen-79574", horizon=3600)
     assert client.last_params == {"sort": "close_to_end", "range_filters.price.min": "1000"}
-    body = TestClient(create_app()).get(f"/categories/{cat_id}").json()
-    assert body["outcome_price_floor"] == 1000.0
+    api = TestClient(create_app())
+    body = api.get(f"/categories/{cat_id}").json()
+    assert body["outcome_price_floor"] == 1000.0 and body["own_floor"] is True
+
+    # the dashboard sets and clears the floor through the API
+    body = api.put(f"/categories/{cat_id}/floor", json=250).json()
+    assert body["outcome_price_floor"] == 250.0 and body["own_floor"] is True
+    assert crawler.category_floor("agrar-forst-bauen-79574") == 250.0
+    assert api.put(f"/categories/{cat_id}/floor", json=-1).status_code == 422
+    assert api.put("/categories/999999/floor", json=100).status_code == 404
+    body = api.delete(f"/categories/{cat_id}/floor").json()
+    assert body["outcome_price_floor"] == config.settings.outcome_price_floor and body["own_floor"] is False
 
 
 def test_listing_filed_outside_the_tree_is_closed_by_its_search(tmp_db, category_html):

@@ -102,6 +102,8 @@
   .quick { display: flex; flex-wrap: wrap; gap: 6px 14px; }
   .quick .cat { display: flex; gap: 4px; align-items: center; }
   .quick .cat span { margin-right: 2px; }
+  .quick .cat label { display: flex; gap: 4px; align-items: center; font-size: 12px; color: var(--text-2); margin-left: 4px; }
+  .quick .cat input.floor { width: 7ch; padding: 2px 6px; font-size: 12px; }
   .notice { font-size: 12.5px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); }
   .notice.warn { border-color: var(--warn); }
   .notice.error { border-color: var(--crit); color: var(--crit); }
@@ -400,9 +402,39 @@ async function loadWatched() {
   const cats = await api("/categories?scraped_only=true&limit=50");
   $("slug-options").innerHTML = cats.map((c) => `<option value="${esc(c.slug)}">${esc(c.name || "")}</option>`).join("");
   $("quick").innerHTML = cats.length ? cats.map((c) => `<div class="cat"><span title="${esc(c.slug)}">${esc(c.name || c.slug)}</span>
-    ${["refresh", "closing", "full"].map((m) => `<button type="button" class="small" data-slug="${esc(c.slug)}" data-mode="${m}">${m}</button>`).join("")}</div>`).join("")
+    ${["refresh", "closing", "full"].map((m) => `<button type="button" class="small" data-slug="${esc(c.slug)}" data-mode="${m}">${m}</button>`).join("")}
+    ${floorField(c)}</div>`).join("")
     : `<span class="muted">No category has been crawled yet.</span>`;
 }
+
+// The closing pass floor of one category. An empty field means the global default, shown as
+// the placeholder. A change is saved when the field loses focus or on Enter.
+function floorField(c) {
+  return `<label title="closing pass: only listings at or above this price">floor
+    <input type="number" class="floor" min="0" step="1" data-cat="${c.id}" data-slug="${esc(c.slug)}"
+      value="${c.own_floor ? c.outcome_price_floor : ""}" placeholder="${c.own_floor ? "" : c.outcome_price_floor}"
+      aria-label="Closing floor of ${esc(c.name || c.slug)} in CHF"> CHF</label>`;
+}
+
+async function saveFloor(input) {
+  const msg = $("trigger-msg"), raw = input.value.trim();
+  if (raw === input.defaultValue) return;
+  try {
+    const c = raw === ""
+      ? await api(`/categories/${input.dataset.cat}/floor`, { method: "DELETE" })
+      : await api(`/categories/${input.dataset.cat}/floor`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(+raw) });
+    input.defaultValue = c.own_floor ? String(c.outcome_price_floor) : "";
+    input.value = input.defaultValue;
+    input.placeholder = c.own_floor ? "" : String(c.outcome_price_floor);
+    msg.innerHTML = `<div class="notice ok">Closing floor of <code>${esc(c.slug)}</code>: ${n(c.outcome_price_floor)} CHF${c.own_floor ? "" : " (default)"}.</div>`;
+  } catch (e) {
+    input.value = input.defaultValue;
+    msg.innerHTML = `<div class="notice error">${esc(e.message)}</div>`;
+  }
+}
+
+$("quick").addEventListener("change", (e) => { if (e.target.matches("input.floor")) saveFloor(e.target); });
+$("quick").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.matches("input.floor")) { e.preventDefault(); e.target.blur(); } });
 
 // Live search in the slug field: suggestions come from the category table.
 let searchTimer;
