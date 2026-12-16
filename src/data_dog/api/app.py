@@ -42,6 +42,7 @@ from ..db import (
     init_db,
 )
 from ..scraper import Crawler, utcnow
+from ..scraper.crawler import reapply_stored_offer_states
 from ..scraper.watch import WatchConfig, Watcher
 
 log = logging.getLogger(__name__)
@@ -702,6 +703,8 @@ async def _lifespan(_: FastAPI):
     init_db()
     if settings.request_log_days > 0:
         _prune_requests()
+    with get_session() as s:  # offer states fetched before a rule covered them, no request
+        reapply_stored_offer_states(s)
     _resume_enrichments()  # recover rows a previous process left queued mid-backoff
     stop = threading.Event()
     threading.Thread(target=_resume_loop, args=(stop,), daemon=True).start()

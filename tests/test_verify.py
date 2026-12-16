@@ -112,20 +112,67 @@ def test_closed_without_sale_at_its_end_is_unsold(tmp_db, sold_article_html):
     assert (row.outcome, row.final_price, row.outcome_source) == ("unsold", None, "verified")
 
 
-def test_page_never_overrides_an_auction_outcome_or_an_active_listing(tmp_db, sold_article_html):
-    from data_dog.db import Listing, get_session
+def test_page_verifies_an_ended_auction_and_keeps_its_last_bid(tmp_db, sold_article_html):
     from data_dog.ricardo import parse_article_html
 
     detail = parse_article_html(sold_article_html)
     _closed_row(detail.id, status="ended", has_auction=True, bids=4, final_price=900.0)
     row = _store(detail)
-    assert (row.outcome, row.final_price, row.outcome_source) == ("sold", 900.0, "inferred")
-    assert row.article_status == "CLOSED"  # the offer state is stored anyway
+    assert (row.outcome, row.final_price, row.outcome_source) == ("sold", 900.0, "verified")
+
+
+def test_page_turns_an_unsold_auction_into_a_sale_without_a_known_price(tmp_db, sold_article_html):
+    from data_dog.ricardo import parse_article_html
+
+    # no bid seen, but the page says the unit sold: a late bid the crawler missed
+    detail = parse_article_html(sold_article_html)
+    _closed_row(detail.id, status="ended", has_auction=True, bids=0, outcome="unsold", final_price=None)
+    row = _store(detail)
+    assert (row.outcome, row.final_price, row.outcome_source) == ("sold", None, "verified")
+
+
+def test_page_sets_no_outcome_on_an_active_listing(tmp_db, sold_article_html):
+    from data_dog.db import Listing, get_session
+    from data_dog.ricardo import parse_article_html
+
+    detail = parse_article_html(sold_article_html)
+    _closed_row(detail.id)
     with get_session() as s:
         r = s.get(Listing, detail.id)
         r.status, r.outcome, r.outcome_source = "active", None, None
     row = _store(detail)
     assert row.outcome is None and row.outcome_source is None
+    assert row.article_status == "CLOSED"  # the offer state is stored anyway
+
+
+def test_stored_offer_states_are_reapplied_without_a_request(tmp_db):
+    from data_dog.db import Listing, get_session
+    from data_dog.scraper.crawler import reapply_stored_offer_states
+
+    _closed_row("auction-sold", status="ended", has_auction=True, bids=30, final_price=410.0)
+    _closed_row("hybrid-unsold", status="ended", has_auction=True, outcome="unsold", final_price=None)
+    _closed_row("deleted")
+    _closed_row("published")
+    _closed_row("never-fetched")
+    offers = {"auction-sold": ("CLOSED", 1, 0), "hybrid-unsold": ("CLOSED", 1, 1),
+              "deleted": ("DELETED", 1, 1), "published": ("PUBLISHED", 1, 1)}
+    with get_session() as s:
+        for lid, (st, ini, rem) in offers.items():
+            r = s.get(Listing, lid)
+            r.article_status, r.initial_quantity, r.remaining_quantity = st, ini, rem
+    with get_session() as s:
+        assert reapply_stored_offer_states(s) == 3
+    with get_session() as s:
+        got = {lid: (r.outcome, r.final_price, r.outcome_source) for lid in [*offers, "never-fetched"] if (r := s.get(Listing, lid))}
+    assert got == {
+        "auction-sold": ("sold", 410.0, "verified"),
+        "hybrid-unsold": ("unsold", None, "verified"),
+        "deleted": ("withdrawn", None, "verified"),
+        "published": ("sold", 1250.0, "inferred"),
+        "never-fetched": ("sold", 1250.0, "inferred"),
+    }
+    with get_session() as s:
+        assert reapply_stored_offer_states(s) == 0  # nothing left to do
 
 
 def test_still_published_page_leaves_the_inferred_outcome(tmp_db, sold_article_html):
