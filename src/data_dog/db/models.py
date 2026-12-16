@@ -88,8 +88,9 @@ class Listing(Base):
     status: Mapped[str] = mapped_column(String, default="active", index=True)
     # consecutive complete crawls of its category that did not see this listing; 0 when seen
     missed_runs: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    # Set when the listing leaves ``active``, derived from the last observation (ricardo's article
-    # pages are not reachable, see crawler docs), cleared if it is seen again:
+    # Set when the listing leaves ``active``, derived from the last observation, cleared if it is
+    # seen again (outcome_source=inferred). A verification replaces it with what the article page
+    # says (outcome_source=verified, see ``Crawler.store_article_detail``):
     #   sold       ended auction with at least one bid (final_price = last bid seen), or a listing
     #              with a buy-now option that vanished before its end date (final_price = buy-now)
     #   unsold     reached its end date without a bid / without being bought
@@ -99,6 +100,13 @@ class Listing(Base):
     outcome: Mapped[str | None] = mapped_column(String, index=True)
     final_price: Mapped[float | None] = mapped_column(Float)
     outcome_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # inferred: derived from the last search observation; verified: read from the article page
+    outcome_source: Mapped[str | None] = mapped_column(String, index=True)
+    # offer state from the latest article-page fetch: PUBLISHED, CLOSED or DELETED, and the units
+    # offered and still for sale (initial - remaining units were sold)
+    article_status: Mapped[str | None] = mapped_column(String)
+    initial_quantity: Mapped[int | None] = mapped_column(Integer)
+    remaining_quantity: Mapped[int | None] = mapped_column(Integer)
     is_promo: Mapped[bool] = mapped_column(Boolean, default=False)
     image: Mapped[str | None] = mapped_column(Text)
     description_html: Mapped[str | None] = mapped_column(Text)
@@ -110,6 +118,9 @@ class Listing(Base):
     #   done     the article page was fetched and stored (enriched_at is set)
     #   failed   the solve raised, usually a challenge or a rate limit (enrich_error says why)
     enrich_state: Mapped[str | None] = mapped_column(String, index=True)
+    # why the article page is fetched: manual (POST /enrich, data-dog enrich) or verify (queued by
+    # a crawl when a listing with a buy-now option vanished early, to learn whether it sold)
+    enrich_reason: Mapped[str | None] = mapped_column(String)
     enriched_at: Mapped[datetime | None] = mapped_column(DateTime)
     enrich_error: Mapped[str | None] = mapped_column(Text)
     # while queued, the time the next attempt is due; a sweep re-queues a row left queued (a

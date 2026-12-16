@@ -63,6 +63,14 @@ _BACKFILL = {
     ("listings", "enrich_state"): [
         "CREATE INDEX IF NOT EXISTS ix_listings_enrich_state ON listings (enrich_state)",
     ],
+    # every outcome stored before verification existed came from the last search observation
+    ("listings", "outcome_source"): [
+        "CREATE INDEX IF NOT EXISTS ix_listings_outcome_source ON listings (outcome_source)",
+        "UPDATE listings SET outcome_source = 'inferred' WHERE outcome IS NOT NULL",
+    ],
+    ("listings", "enrich_reason"): [
+        "UPDATE listings SET enrich_reason = 'manual' WHERE enrich_state IS NOT NULL",
+    ],
     # the best guess for rows enriched before the column existed; a failed one has no time at all
     ("listings", "enrich_updated_at"): [
         "UPDATE listings SET enrich_updated_at = COALESCE(enriched_at, enrich_retry_at) WHERE enrich_state IS NOT NULL",

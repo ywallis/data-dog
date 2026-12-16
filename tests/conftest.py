@@ -30,3 +30,17 @@ def tmp_db(tmp_path, monkeypatch):
     dbs.init_db(path)
     yield path
     dbs.reset_engine()
+
+
+@pytest.fixture(scope="session")
+def sold_article_html() -> str:
+    """A fixed-price listing bought before its end date, in the RSC page format (2026-12-16)."""
+    with gzip.open(FIXTURES / "longines-conquest-sold.article.html.gz", "rt", encoding="utf-8") as f:
+        return f.read()
+
+
+@pytest.fixture(scope="session")
+def deleted_article_html() -> str:
+    """An auction the seller withdrew before its end date, in the RSC page format (2026-12-16)."""
+    with gzip.open(FIXTURES / "rolex-oyster-deleted.article.html.gz", "rt", encoding="utf-8") as f:
+        return f.read()

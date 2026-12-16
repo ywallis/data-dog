@@ -142,8 +142,8 @@ def article(article_id: str):
 def enrich(
     article_ids: list[str] = typer.Argument(..., help="ricardo article ids or full slugs, e.g. jaeger-lecoultre-memovox-gold-1331632258"),
 ):
-    """Fetch article page(s) and store the description HTML, image gallery and structured
-    attributes onto each listing row. Article pages sit behind a Turnstile challenge, so every id
+    """Fetch article page(s) and store the description HTML, image gallery, structured attributes
+    and offer state onto each listing row; a closed listing gets its verified outcome. Article pages sit behind a Turnstile challenge, so every id
     costs one solve in a real Chrome (tens of seconds): a spot enrichment, not a bulk one. A rate
     limit or challenge is retried with exponential backoff (see DATADOG_ENRICH_RETRIES). The
     listing must already exist from a crawl; an id that was never crawled is reported and skipped,
@@ -161,13 +161,17 @@ def enrich(
         m = re.search(r"(\d+)$", article_id)
         listing_id = m.group(1) if m else article_id
         with get_session() as session:
-            if not crawler.set_enrich_state(session, listing_id, "queued"):
+            if not crawler.set_enrich_state(session, listing_id, "queued", reason="manual"):
                 typer.echo(f"{article_id}: no listing row, skipped")
                 continue
         crawler.enrich_listing(listing_id, progress=lambda msg, aid=article_id: typer.echo(f"{aid}: {msg}"))
         with get_session() as session:
             row = session.get(Listing, listing_id)
         summary = f"{len(row.images or [])} images, {len(row.attributes or [])} attributes, description {'yes' if row.description_html else 'no'}"
+        if row.article_status:
+            summary += f", offer {row.article_status} {row.remaining_quantity}/{row.initial_quantity} left"
+        if row.outcome:
+            summary += f", outcome {row.outcome} ({row.outcome_source})"
         typer.echo(f"{article_id}: {row.enrich_state} ({summary})")
 
 

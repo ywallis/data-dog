@@ -79,10 +79,14 @@ class ArticleImage(BaseModel):
 
 
 class ArticleDetail(BaseModel):
-    """What an article (item detail) page adds over the search-result card. The page is a Next.js
-    ``__NEXT_DATA__`` blob, not the RSC stream the category pages use, so it has its own parser
-    (``parse_article_html``). Only the parts worth persisting are kept; the page also carries the
-    offer, seller score, view/watchlist counts, shipping and location."""
+    """What an article (item detail) page adds over the search-result card (``parse_article_html``).
+    Only the parts worth persisting are kept; the page also carries the seller score,
+    view/watchlist counts, shipping and location.
+
+    The offer state tells how a listing closed, which the search results cannot: ``status`` is
+    ``PUBLISHED`` while it runs, ``CLOSED`` once it ended or sold out, ``DELETED`` when the seller
+    withdrew it. ``initial_quantity - remaining_quantity`` units were sold, and ``closed_at``
+    (the offer's end date) moves to the moment the listing closed early."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -90,3 +94,14 @@ class ArticleDetail(BaseModel):
     description_html: str | None = None
     images: list[ArticleImage] = []
     attributes: list[dict[str, Any]] = []
+    status: str | None = None
+    offer_type: str | None = None
+    initial_quantity: int | None = None
+    remaining_quantity: int | None = None
+    closed_at: datetime | None = None
+
+    @property
+    def sold_quantity(self) -> int | None:
+        if self.initial_quantity is None or self.remaining_quantity is None:
+            return None
+        return max(0, self.initial_quantity - self.remaining_quantity)
