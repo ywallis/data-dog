@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from starlette.concurrency import run_in_threadpool
 
 from ..config import settings
@@ -88,6 +88,10 @@ class ListingOut(BaseModel):
     outcome: Literal["sold", "unsold", "withdrawn"] | None
     final_price: float | None
     outcome_at: datetime | None
+    # inferred: derived from the last search observation (a vanished buy-now listing may have been
+    # withdrawn rather than bought); verified: read from the article page, and outcome_at is then
+    # the moment the offer closed
+    outcome_source: Literal["inferred", "verified"] | None
 
 
 class ListingDetailOut(ListingOut):
@@ -95,8 +99,15 @@ class ListingDetailOut(ListingOut):
     description_html: str | None
     images: list[dict] | None
     attributes: list[dict] | None
+    # offer state from the latest article-page fetch: PUBLISHED, CLOSED or DELETED, and the
+    # units offered and still for sale (initial - remaining were sold)
+    article_status: str | None
+    initial_quantity: int | None
+    remaining_quantity: int | None
     # lifecycle so a caller can tell queued from done from failed without reading logs
     enrich_state: Literal["queued", "done", "failed"] | None
+    # manual (requested by someone) or verify (queued by a crawl to learn whether it sold)
+    enrich_reason: Literal["manual", "verify"] | None
     enriched_at: datetime | None
     enrich_error: str | None
     enrich_retry_at: datetime | None
@@ -210,6 +221,12 @@ class EnrichmentOut(BaseModel):
     title: str
     url: str
     state: Literal["queued", "done", "failed"]
+    # manual (POST /enrich, data-dog enrich) or verify (queued by a crawl when a listing with a
+    # buy-now option vanished early, to learn whether it sold)
+    reason: Literal["manual", "verify"] | None
+    # the listing's outcome and where it comes from, so a verification's result shows here
+    outcome: Literal["sold", "unsold", "withdrawn"] | None
+    outcome_source: Literal["inferred", "verified"] | None
     # last change of state or error
     updated_at: datetime | None
     enriched_at: datetime | None
@@ -337,6 +354,7 @@ def _listing_out(row: Listing) -> ListingOut:
         condition=row.condition, seller_id=row.seller_id, start_date=row.start_date, end_date=row.end_date,
         first_seen_at=row.first_seen_at, last_seen_at=row.last_seen_at, status=row.status,
         missed_runs=row.missed_runs or 0, outcome=row.outcome, final_price=row.final_price, outcome_at=row.outcome_at,
+        outcome_source=row.outcome_source,
     )
 
 
@@ -344,6 +362,8 @@ def _listing_detail_out(row: Listing) -> ListingDetailOut:
     return ListingDetailOut(
         **_listing_out(row).model_dump(),
         description_html=row.description_html, images=row.images, attributes=row.attributes,
+        article_status=row.article_status, initial_quantity=row.initial_quantity,
+        remaining_quantity=row.remaining_quantity, enrich_reason=row.enrich_reason,
         enrich_state=row.enrich_state, enriched_at=row.enriched_at, enrich_error=row.enrich_error,
         enrich_retry_at=row.enrich_retry_at,
     )
@@ -620,18 +640,50 @@ def _schedule_enrich(listing_id: str) -> None:
     threading.Thread(target=_run_enrich, args=(listing_id,), daemon=True).start()
 
 
+_VERIFY = Listing.enrich_reason == "verify"
+_MANUAL = or_(Listing.enrich_reason.is_(None), Listing.enrich_reason != "verify")
+
+
 def _resume_enrichments(schedule=None) -> list[str]:
-    """Re-queue listings a restart left ``queued``: those due now, or with no retry time set. The
-    default ``schedule`` spawns a thread; tests pass a synchronous recorder."""
+    """Start the enrichments that are due. Manual ones: every row left ``queued`` (by a restart,
+    or by ``data-dog enrich`` in another process) that is due now or has no retry time. Then at
+    most one verification (``_next_verification``). The default ``schedule`` spawns a thread;
+    tests pass a synchronous recorder."""
     schedule = schedule or _schedule_enrich
+    now = utcnow()
     with get_session() as s:
-        due = list(s.scalars(select(Listing.id).where(
-            Listing.enrich_state == "queued",
-            or_(Listing.enrich_retry_at.is_(None), Listing.enrich_retry_at <= utcnow()),
-        )))
-    for listing_id in due:
+        due_now = (Listing.enrich_state == "queued",
+                   or_(Listing.enrich_retry_at.is_(None), Listing.enrich_retry_at <= now))
+        due = list(s.scalars(select(Listing.id).where(*due_now, _MANUAL)))
+        verify = _next_verification(s, now, waiting_manual=bool(due))
+    for listing_id in due + verify:
         schedule(listing_id)
-    return due
+    return due + verify
+
+
+def _next_verification(s, now: datetime, waiting_manual: bool) -> list[str]:
+    """The verification to start now, if any: the queued one whose listing vanished most recently
+    (a retry interrupted by a restart first). None while a manual enrichment waits or another
+    verification runs in this process, nor within ``verify_interval`` of the last one finishing,
+    so verifications use the article-page budget evenly and after requests made by hand. Queued
+    ones older than ``verify_max_age`` are given up first; a listing seen again is not verified."""
+    s.execute(update(Listing).where(
+        Listing.enrich_state == "queued", _VERIFY,
+        Listing.outcome_at < now - timedelta(seconds=settings.verify_max_age),
+    ).values(enrich_state="failed", enrich_retry_at=None, enrich_updated_at=now,
+             enrich_error=f"not verified within {settings.verify_max_age / 86400:g} days"))
+    with _active_lock:
+        active = set(_active_enrich)
+    if waiting_manual or s.scalar(select(func.count()).where(Listing.id.in_(active), _VERIFY)):
+        return []
+    last = s.scalar(select(func.max(Listing.enrich_updated_at)).where(_VERIFY, Listing.enrich_state.in_(("done", "failed"))))
+    if last is not None and last > now - timedelta(seconds=settings.verify_interval):
+        return []
+    nxt = s.scalar(select(Listing.id).where(
+        Listing.enrich_state == "queued", _VERIFY, Listing.status == "gone",
+        or_(Listing.enrich_retry_at.is_(None), Listing.enrich_retry_at <= now),
+    ).order_by(Listing.enrich_retry_at.is_(None), Listing.outcome_at.desc(), Listing.id).limit(1))
+    return [nxt] if nxt is not None else []
 
 
 def _resume_loop(stop: threading.Event) -> None:
@@ -795,6 +847,8 @@ def create_app() -> FastAPI:
         include_subcategories: bool = True,
         status: Literal["active", "ended", "gone", "closed", "any"] = Query("active", description="closed = ended or gone"),
         outcome: Literal["sold", "unsold", "withdrawn"] | None = Query(None, description="only closed listings with this outcome"),
+        outcome_source: Literal["inferred", "verified"] | None = Query(
+            None, description="verified = outcome read from the article page; inferred = from the last search observation"),
         type: Literal["auction", "buy_now", "any"] = Query(
             "any",
             description="auction = listings with an auction, priced by bid_price; buy_now = listings that can be "
@@ -825,6 +879,8 @@ def create_app() -> FastAPI:
                 stmt = stmt.where(Listing.status == status)
             if outcome is not None:
                 stmt = stmt.where(Listing.outcome == outcome)
+            if outcome_source is not None:
+                stmt = stmt.where(Listing.outcome_source == outcome_source)
             if type == "auction":
                 stmt = stmt.where(Listing.has_auction.is_(True))
                 price_col, price_basis = Listing.bid_price, "bid_price"
@@ -1000,6 +1056,7 @@ def create_app() -> FastAPI:
                     _active_enrich.discard(listing_id)
                 raise HTTPException(404, "unknown listing")
             row.enrich_state = "queued"
+            row.enrich_reason = "manual"
             row.enrich_error = None
             row.enrich_retry_at = None
             row.enrich_updated_at = utcnow()
@@ -1009,6 +1066,7 @@ def create_app() -> FastAPI:
     @app.get("/enrich", response_model=EnrichmentsPage)
     def list_enrichments(
         state: Literal["queued", "done", "failed"] | None = None,
+        reason: Literal["manual", "verify"] | None = None,
         limit: int = Query(50, le=500),
     ):
         """Listings an enrichment was requested for, most recently changed first, with the count
@@ -1020,13 +1078,18 @@ def create_app() -> FastAPI:
             stmt = select(Listing).where(Listing.enrich_state.is_not(None))
             if state:
                 stmt = stmt.where(Listing.enrich_state == state)
+            if reason == "verify":
+                stmt = stmt.where(_VERIFY)
+            elif reason == "manual":
+                stmt = stmt.where(_MANUAL)
             rows = s.scalars(
                 stmt.order_by(Listing.enrich_updated_at.desc().nulls_last(), Listing.id.desc()).limit(limit)
             ).all()
             with _active_lock:
                 active = set(_active_enrich)
             items = [EnrichmentOut(
-                id=r.id, title=r.title, url=r.url, state=r.enrich_state, updated_at=r.enrich_updated_at,
+                id=r.id, title=r.title, url=r.url, state=r.enrich_state, reason=r.enrich_reason,
+                outcome=r.outcome, outcome_source=r.outcome_source, updated_at=r.enrich_updated_at,
                 enriched_at=r.enriched_at, error=r.enrich_error, retry_at=r.enrich_retry_at, active=r.id in active,
             ) for r in rows]
         return EnrichmentsPage(counts={k: counts.get(k, 0) for k in ("queued", "done", "failed")}, items=items)

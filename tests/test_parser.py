@@ -68,3 +68,30 @@ def test_truncated_next_data_raises_parse_error():
     html = '<script id="__NEXT_DATA__" type="application/json">{"props":{"article":{"id":1,"description":{"html":"cut</script>'
     with pytest.raises(ParseError):
         extract_next_data(html)
+
+
+def test_parses_sold_article_from_rsc_page(sold_article_html):
+    # the page format of December 2026: no __NEXT_DATA__, the article sits in the RSC stream
+    from datetime import UTC, datetime
+
+    d = parse_article_html(sold_article_html)
+    assert d.id == "1337096716"
+    assert d.description_html and "Longines Conquest" in d.description_html
+    assert d.images and d.images[0].url.endswith("longines-conquest-automatique-neuve")
+    assert {a["key"] for a in d.attributes} >= {"color"}
+    assert (d.status, d.offer_type) == ("CLOSED", "fixed_price")
+    assert (d.initial_quantity, d.remaining_quantity, d.sold_quantity) == (1, 0, 1)
+    # bought on 2026-12-14, thirteen days before its planned end on 2026-12-27
+    assert d.closed_at.astimezone(UTC).replace(tzinfo=None) == datetime(2026, 12, 14, 23, 0, 56, 700000)
+
+
+def test_parses_deleted_article_from_rsc_page(deleted_article_html):
+    d = parse_article_html(deleted_article_html)
+    assert d.id == "1338208844"
+    assert (d.status, d.offer_type) == ("DELETED", "auction")
+    assert (d.initial_quantity, d.remaining_quantity, d.sold_quantity) == (1, 1, 0)
+
+
+def test_old_article_page_still_parses_its_offer(article_html):
+    d = parse_article_html(article_html)
+    assert (d.status, d.offer_type, d.sold_quantity) == ("PUBLISHED", "auction", 0)

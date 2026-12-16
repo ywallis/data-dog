@@ -24,8 +24,8 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /listings` | filter by `category_id` (subtree by default), `type=auction\|buy_now`, `min_price`, `max_price`, `q`, `condition`, `seller_id`, `ending_before`, `started_after` (new on ricardo since), `first_seen_after` (new to the database since), `seen_after`, `status` (`closed` = ended or gone), `outcome=sold\|unsold\|withdrawn`; sort by price / ending soon / newest / most bids / final price; paginated |
-| `GET /listings/{id}` | one listing, plus `description_html`, `images` and `attributes` once enriched (null before), and the `enrich_state` / `enriched_at` / `enrich_error` / `enrich_retry_at` lifecycle |
+| `GET /listings` | filter by `category_id` (subtree by default), `type=auction\|buy_now`, `min_price`, `max_price`, `q`, `condition`, `seller_id`, `ending_before`, `started_after` (new on ricardo since), `first_seen_after` (new to the database since), `seen_after`, `status` (`closed` = ended or gone), `outcome=sold\|unsold\|withdrawn`, `outcome_source=inferred\|verified`; sort by price / ending soon / newest / most bids / final price; paginated |
+| `GET /listings/{id}` | one listing, plus `description_html`, `images`, `attributes` and the offer state (`article_status`, `initial_quantity`, `remaining_quantity`) once enriched (null before), and the `enrich_reason` / `enrich_state` / `enriched_at` / `enrich_error` / `enrich_retry_at` lifecycle |
 | `GET /listings/{id}/history` | price observations over time |
 | `GET /categories` | search categories (`q`, `parent_id`, `scraped_only`) |
 | `GET /listings/{id}/details` | details agents and users added to the listing, oldest first, filter by `author` |
@@ -35,8 +35,8 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 | `PUT /categories/{id}/detail-schema`, `DELETE ...` | set or remove a category's own detail schema (draft 2020-12); it applies to the subtree unless a closer category has one; stored details are not checked again |
 | `GET /categories/{id}/stats` | count / min / max / mean / median of current prices, split auction vs buy-now |
 | `POST /scrape/{slug}` | queue a crawl (one runs at a time); `mode=refresh` for the cheap incremental pass, `mode=closing` for the final-price pass |
-| `POST /enrich/{id}` | queue one article-page fetch for a crawled listing (one job at a time, tens of seconds), storing its description, images and attributes; sets `enrich_state=queued`, then `done` or `failed`; a rate limit or challenge retries with exponential backoff (`DATADOG_ENRICH_RETRIES`, default 3), and a row left queued by a restart is re-queued by a background sweep (`DATADOG_ENRICH_POLL`); 404 if the listing is unknown |
-| `GET /enrich` | listings an enrichment was requested for, most recently changed first, filter by `state`; `active` marks one a thread of this API process works on, and `counts` gives the rows per state |
+| `POST /enrich/{id}` | queue one article-page fetch for a crawled listing (one job at a time, tens of seconds), storing its description, images, attributes and offer state, and the verified outcome of a closed listing; sets `enrich_reason=manual` and `enrich_state=queued`, then `done` or `failed`; a rate limit or challenge retries with exponential backoff (`DATADOG_ENRICH_RETRIES`, default 3), and a row left queued by a restart is re-queued by a background sweep (`DATADOG_ENRICH_POLL`); 404 if the listing is unknown |
+| `GET /enrich` | listings an enrichment was requested for, most recently changed first, filter by `state` and `reason` (`manual` or `verify`), with each listing's `outcome` and `outcome_source`; `active` marks one a thread of this API process works on, and `counts` gives the rows per state |
 | `GET /watch` | the watch loop of this API process: config, what it does now (`activity`, `current_slug`, `sleeping_until`, `rate_limited_until`), the last pass per category and its recent log |
 | `PUT /watch` | start the watch loop (`slugs`, `every`, `full_every`, `closing_every`, `full_at`, the same options as `data-dog watch`), or change the config of the running one; saved, so it starts again when the API restarts |
 | `DELETE /watch` | stop the watch loop and keep it stopped after a restart; a pass in progress aborts at its next page |
@@ -135,9 +135,9 @@ minutes, and between 03:00 and 05:00 about 0.1% of auctions end per hour, agains
 20:00 and 21:00. Runs carry
 `kind=full|refresh|closing`; only full runs close missing listings.
 
-**Outcomes come from the last observation, not from the article page.** Article pages
+**Outcomes come from the last observation first.** Article pages
 (`/de/a/<id>/`) sit behind an interactive Cloudflare challenge that the category pages do not
-have; they are fetchable (see Access) but the crawler does not fetch them per listing. When a
+have. They are fetchable (see Access), but not for every listing. When a
 listing leaves `active` the crawler derives `outcome`,
 `final_price` and `outcome_at` from what it last saw: an ended auction with bids is `sold` at the
 last bid seen, one without bids `unsold`; a listing with a buy-now option that vanishes before its
@@ -154,6 +154,48 @@ by `GET /categories/{id}`); `closing --floor` overrides both for one run. Below 
 the hourly refresh observation is all there is. Of the ended auctions with bids that finished at or
 above 500 CHF, about a quarter were observed below 500 earlier, so the floor is applied to the price
 at the time of the pass, not at the first sight.
+
+**Verification of buy-now outcomes.** The search results cannot tell a buy-now purchase from a
+withdrawal. Both make the listing vanish before its end date. The article page can. Its
+`article.offer` object gives `initial_quantity` and `remaining_quantity`, and `article.status` is
+`PUBLISHED`, `CLOSED` or `DELETED`. Probes on 2026-12-16 showed two cases:
+
+* Bought: listing 1337096716 (fixed price, 1250 CHF, planned end 2026-12-27) showed `CLOSED`,
+  0 of 1 units left, and `offer.end_date` moved to the sale time (2026-12-14 23:00:56).
+* Withdrawn: listing 1338208844 (auction, no bids, vanished four days early) showed `DELETED`,
+  1 of 1 units left, and `offer.end_date` moved to the deletion time.
+
+The page's schema.org data says `SoldOut` in both cases, so the crawler does not use it.
+
+A full crawl that flags a listing `gone` queues a verification when the listing has a buy-now
+option priced at `DATADOG_VERIFY_PRICE_FLOOR` (1000 CHF) or more. A verification is an
+enrichment with `enrich_reason=verify`. The background sweep of `data-dog serve` runs them, so
+nothing is verified while no API process runs. The sweep obeys these rules:
+
+* It starts a verification only when no manual enrichment waits.
+* It runs one verification at a time.
+* It waits `DATADOG_VERIFY_INTERVAL` (1800 s) after the previous verification ends.
+* It takes the listing that vanished most recently first.
+* It gives up a verification that is still queued `DATADOG_VERIFY_MAX_AGE` (7 days) after the
+  listing vanished, and marks it `failed`.
+* It skips a listing that a crawl sees again, and the crawl drops its verification.
+
+Above 1000 CHF the watched categories lose about 50 buy-now listings a day, and the interval
+allows 48 verifications a day at most. So some verifications expire on busy days. Raise the floor
+when the `failed` count grows. Set `DATADOG_VERIFY=false` to stop queueing verifications.
+
+A fetched article page replaces the inferred outcome of a `gone` listing, or of an `ended`
+listing without an auction, and sets `outcome_source=verified`:
+
+* `DELETED` gives `withdrawn` and no final price.
+* `CLOSED` with at least one unit sold gives `sold` at the buy-now price.
+* `CLOSED` with no unit sold gives `withdrawn` for a `gone` listing and `unsold` for an `ended` one.
+* `PUBLISHED` leaves the outcome as it is. A crawl missed the listing twice.
+
+`outcome_at` then becomes the time the offer closed. An ended auction keeps the outcome its bids
+gave. The page does not show the price of an accepted price offer, so a sale through a price
+offer reports the buy-now price. Every outcome stored before verification existed has
+`outcome_source=inferred`.
 
 Not worth it: the `RSC: 1` request header returns the bare server-component stream (270 KB
 instead of 910 KB, same data, parseable by `find_srp_data` directly) but wall time is the
@@ -212,6 +254,9 @@ into an empty Postgres database once.
   withdrawn. `active` with `missed_runs=1` means "not seen in the latest crawl, probably a
   pagination miss". A listing seen again always returns to `active`. `outcome` (`sold`, `unsold`,
   `withdrawn`), `final_price` and `outcome_at` are derived when the listing closes, see above.
+  `outcome_source` says `inferred` (from the last observation) or `verified` (from the article
+  page). `article_status`, `initial_quantity` and `remaining_quantity` hold the offer state of the
+  latest article-page fetch, and `enrich_reason` says why the page was fetched.
 * `price_observations`: append-only; a row on first sight and whenever bid, buy-now price or
   bid count changes. Re-crawls of unchanged listings add nothing.
 * `categories`: tree + ricardo's counts, filled from the sitemaps and lazily from breadcrumbs.
@@ -251,6 +296,9 @@ Pick the categories you care about and `watch` them.
 * Watch whether `cf_clearance` replay becomes viable again from a rested IP (see Access); only
   then would fetching closing auctions' article pages be a way to final prices from the last
   minutes. At one browser solve per article it is not.
+* Confirm what a fixed-price listing that expired unsold shows. The expected page is `CLOSED`
+  with all units left. No probe has seen one yet.
+* Measure how many verifications a day the IP tolerates, and tune `DATADOG_VERIFY_INTERVAL`.
 * Refresh tuning: measure how many `close_to_end` pages an hourly pass really needs, and whether
   a category's price-slice plan can be cached between full crawls (saves ~25 probe requests).
 * Auth / rate limiting on the API if it is exposed beyond localhost.

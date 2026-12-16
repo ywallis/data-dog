@@ -235,10 +235,10 @@
     </form>
     <div id="enrich-msg"></div>
     <div class="table-wrap scroll"><table>
-      <thead><tr><th>Listing</th><th>State</th><th>Updated</th><th>Next attempt</th><th>Error</th><th></th></tr></thead>
+      <thead><tr><th>Listing</th><th>Reason</th><th>State</th><th>Outcome</th><th>Updated</th><th>Next attempt</th><th>Error</th><th></th></tr></thead>
       <tbody id="enrichments"></tbody>
     </table></div>
-    <p class="muted" style="font-size:12px;margin:10px 0 0">Each enrichment fetches one article page (tens of seconds) and never runs alongside a crawl of this API process. A rate limit or challenge is retried with backoff.</p>
+    <p class="muted" style="font-size:12px;margin:10px 0 0">Each enrichment fetches one article page (tens of seconds) and never runs alongside a crawl of this API process. A rate limit or challenge is retried with backoff. Verifications are queued by full crawls when a listing with a buy-now option above <code>DATADOG_VERIFY_PRICE_FLOOR</code> vanishes early: they run one at a time, at most one per <code>DATADOG_VERIFY_INTERVAL</code>, after any enrichment requested by hand, and their outcome shows as verified.</p>
   </section>
 
   <section class="card" aria-labelledby="h-runs">
@@ -589,13 +589,15 @@ async function loadEnrichments() {
     b.textContent = `${k || "all"} ${n(k ? page.counts[k] : total)}`;
   });
   $("enrichments").innerHTML = page.items.map((e) => {
-    const next = e.state === "queued" && e.retry_at ? until(parseTs(e.retry_at)) : e.state === "queued" && !e.active ? "after the next sweep" : "–";
+    const next = e.state === "queued" && e.retry_at ? until(parseTs(e.retry_at)) : e.state === "queued" && !e.active
+      ? (e.reason === "verify" ? "in the verification queue" : "after the next sweep") : "–";
+    const outcome = e.outcome ? `${esc(e.outcome)} <span class="muted">${esc(e.outcome_source || "")}</span>` : "–";
     return `<tr><td class="title"><a href="${esc(e.url)}" target="_blank" rel="noopener" title="${esc(e.title)}">${esc(e.title)}</a>
         <span class="mono muted">${esc(e.id)}</span></td>
-      <td>${enrichBadge(e)}</td><td>${timeCell(e.updated_at)}</td><td>${esc(next)}</td>
+      <td>${esc(e.reason || "manual")}</td><td>${enrichBadge(e)}</td><td>${outcome}</td><td>${timeCell(e.updated_at)}</td><td>${esc(next)}</td>
       <td class="err" title="${esc(e.error)}">${esc(e.error || "")}</td>
       <td>${e.state === "failed" ? `<button type="button" class="small" data-enrich="${esc(e.id)}">retry</button>` : ""}</td></tr>`;
-  }).join("") || `<tr><td colspan="6" class="empty">No enrichment requested${state.enrichState ? " in this state" : ""}.</td></tr>`;
+  }).join("") || `<tr><td colspan="8" class="empty">No enrichment requested${state.enrichState ? " in this state" : ""}.</td></tr>`;
 }
 
 async function enrich(listingId) {

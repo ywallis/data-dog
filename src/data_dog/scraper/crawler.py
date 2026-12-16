@@ -31,8 +31,9 @@ passes ``refresh_category`` fetches only what can have changed:
 Only ``gone`` (bought now or withdrawn early) still needs a full pass, so run one daily.
 
 Outcomes. ricardo's article pages sit behind a Cloudflare managed challenge (captcha) that the
-category pages do not have, so what a listing finally sold for can only be derived from the last
-search-result observation before it closed: an ended auction with bids counts as ``sold`` at the
+category pages do not have, so each one costs a browser solve. A closing outcome is therefore
+first derived from the last search-result observation before it closed (``outcome_source``
+``inferred``): an ended auction with bids counts as ``sold`` at the
 last bid seen, one without bids as ``unsold``; a listing with a buy-now option that vanishes
 early counts as ``sold`` at the buy-now price, an auction without one as ``withdrawn``. Late bids
 are invisible unless the listing was observed shortly before its end, which is what
@@ -40,6 +41,14 @@ are invisible unless the listing was observed shortly before its end, which is w
 ``range_filters.price.min=outcome_price_floor``, until the page reaches listings ending after
 ``closing_horizon``. Above 500 CHF that is about one page per category, so it can run every few
 minutes; below the floor the hourly refresh observation is all there is.
+
+Verification. "Vanished early with a buy-now option" is a purchase or a withdrawal, and only the
+article page tells which. A full crawl that flags such a listing ``gone`` and finds it priced at
+``verify_price_floor`` or more queues an enrichment with reason ``verify``; the API's sweep runs
+them one at a time, spaced by ``verify_interval``. ``store_article_detail`` then replaces the
+inferred outcome with the page's (``outcome_source`` ``verified``): ``DELETED`` is ``withdrawn``,
+``CLOSED`` with units sold is ``sold`` and with none is ``withdrawn`` (gone) or ``unsold``
+(ended), and ``outcome_at`` becomes the moment the offer closed.
 """
 
 from __future__ import annotations
@@ -51,7 +60,7 @@ import time
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, case, select, update
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -94,6 +103,7 @@ def _ended_values() -> dict:
         "outcome": case((sold, "sold"), else_="unsold"),
         "final_price": case((sold, Listing.bid_price), else_=None),
         "outcome_at": Listing.end_date,
+        "outcome_source": "inferred",
     }
 
 
@@ -105,7 +115,31 @@ def _gone_values() -> dict:
         "outcome": case((bought, "sold"), else_="withdrawn"),
         "final_price": case((bought, Listing.buy_now_price), else_=None),
         "outcome_at": Listing.last_seen_at,
+        "outcome_source": "inferred",
     }
+
+
+def apply_verified_outcome(row: Listing, detail: ArticleDetail) -> bool:
+    """Replace a closed listing's inferred outcome with what its article page says. Applies to
+    listings that vanished early (``gone``) and to ended listings without an auction; an ended
+    auction keeps the outcome its bids gave. Returns whether the outcome was set."""
+    if row.status == "active" or (row.status == "ended" and row.has_auction):
+        return False
+    closed_at = _naive_utc(detail.closed_at)
+    if detail.status == "DELETED":
+        outcome, price = "withdrawn", None
+    elif detail.status == "CLOSED" and detail.sold_quantity is not None:
+        if detail.sold_quantity > 0:
+            outcome, price = "sold", row.buy_now_price
+        else:
+            outcome, price = ("withdrawn" if row.status == "gone" else "unsold"), None
+    else:  # still PUBLISHED (a crawl missed it twice), or a closed page without quantities
+        return False
+    row.outcome = outcome
+    row.final_price = price
+    row.outcome_at = closed_at or row.outcome_at
+    row.outcome_source = "verified"
+    return True
 
 
 class Crawler:
@@ -211,6 +245,12 @@ class Crawler:
         row.outcome = None
         row.final_price = None
         row.outcome_at = None
+        row.outcome_source = None
+        if row.enrich_state == "queued" and row.enrich_reason == "verify":
+            # it is back, so there is nothing to verify; a crawl had missed it twice
+            row.enrich_state = row.enrich_reason = row.enrich_retry_at = None
+            row.enrich_error = None
+            row.enrich_updated_at = now
         row.is_promo = a.is_promo
         row.image = a.image
         if changed:
@@ -227,26 +267,34 @@ class Crawler:
         run.items_seen += 1
 
     def store_article_detail(self, session: Session, detail: ArticleDetail) -> bool:
-        """Write the article-page fields (description HTML, gallery, attributes) onto an existing
-        listing row and mark it ``done``. Returns False when the listing was never crawled, so the
-        row is not there to update; a crawl owns the rest of the row and this never fabricates one."""
+        """Write the article-page fields (description HTML, gallery, attributes, offer state) onto
+        an existing listing row, verify its outcome if it is closed, and mark it ``done``. Returns
+        False when the listing was never crawled, so the row is not there to update; a crawl owns
+        the rest of the row and this never fabricates one."""
         row = session.get(Listing, detail.id)
         if row is None:
             return False
         row.description_html = detail.description_html
         row.images = [im.model_dump(exclude_none=True) for im in detail.images]
         row.attributes = detail.attributes
+        row.article_status = detail.status
+        row.initial_quantity = detail.initial_quantity
+        row.remaining_quantity = detail.remaining_quantity
+        apply_verified_outcome(row, detail)
         self.set_enrich_state(session, detail.id, "done")
         return True
 
-    def set_enrich_state(self, session: Session, listing_id: str, state: str, error: str | None = None, retry_at: datetime | None = None) -> bool:
+    def set_enrich_state(self, session: Session, listing_id: str, state: str, error: str | None = None,
+                         retry_at: datetime | None = None, reason: str | None = None) -> bool:
         """Record the enrichment lifecycle state (queued | done | failed) so a caller can read it
         back without logs. ``done`` stamps ``enriched_at`` and clears ``enrich_retry_at``; a queued
-        row carries ``retry_at``, the time its next attempt is due. Returns False when there is no
-        such listing row."""
+        row carries ``retry_at``, the time its next attempt is due. ``reason`` (manual | verify)
+        replaces the stored one when given. Returns False when there is no such listing row."""
         row = session.get(Listing, listing_id)
         if row is None:
             return False
+        if reason is not None:
+            row.enrich_reason = reason
         row.enrich_state = state
         row.enrich_error = error
         row.enrich_retry_at = retry_at
@@ -398,10 +446,28 @@ class Crawler:
             update(Listing).where(*base, Listing.end_date.is_not(None), Listing.end_date <= now).values(**_ended_values())
         ).rowcount
         session.execute(update(Listing).where(*base).values(missed_runs=Listing.missed_runs + 1))
-        gone = session.execute(
-            update(Listing).where(*base, Listing.missed_runs >= settings.gone_after_misses).values(**_gone_values())
-        ).rowcount
+        going = (*base, Listing.missed_runs >= settings.gone_after_misses)
+        to_verify = self._verification_candidates(session, going)
+        gone = session.execute(update(Listing).where(*going).values(**_gone_values())).rowcount
+        if to_verify:
+            session.execute(update(Listing).where(Listing.id.in_(to_verify)).values(
+                enrich_state="queued", enrich_reason="verify", enrich_error=None,
+                enrich_retry_at=None, enrich_updated_at=now,
+            ))
         run.items_closed += (ended or 0) + (gone or 0)
+
+    @staticmethod
+    def _verification_candidates(session: Session, going: tuple) -> list[str]:
+        """Listings about to be flagged ``gone`` whose article page is worth a fetch: a buy-now
+        option at ``verify_price_floor`` or more, and no enrichment already queued for them."""
+        if not settings.verify:
+            return []
+        return list(session.scalars(select(Listing.id).where(
+            *going,
+            Listing.has_buy_now.is_(True),
+            Listing.buy_now_price >= settings.verify_price_floor,
+            or_(Listing.enrich_state.is_(None), Listing.enrich_state != "queued"),
+        )))
 
     def last_completed_run(self, session: Session, category_id: int) -> ScrapeRun | None:
         """Latest ``done`` run (full or refresh) of a category; None if it was never crawled."""

@@ -78,6 +78,18 @@ class Settings(BaseSettings):
     # The server sweeps for enrichment rows a restart left queued (recovering an interrupted
     # retry) this often, in seconds.
     enrich_poll: float = 30.0
+    # Verification. A listing with a buy-now option that vanishes before its end date was either
+    # bought or withdrawn, and the search results cannot tell which. A full crawl therefore queues
+    # an article-page fetch (reason "verify") for each such listing priced at or above
+    # verify_price_floor CHF; the page says CLOSED with units sold, or DELETED. The API process
+    # starts at most one verification per verify_interval seconds, never while a manual
+    # enrichment waits, newest closure first. One that has not run verify_max_age seconds after
+    # the listing vanished is given up (failed), so the queue cannot grow without end.
+    # verify=false stops queueing new verifications.
+    verify: bool = True
+    verify_price_floor: float = 1000.0
+    verify_interval: float = 1800.0
+    verify_max_age: float = 7 * 86400
     # The API records every request it serves (api_requests) for the dashboard; rows older than
     # this many days are deleted. 0 turns the request log off.
     request_log_days: int = 30
