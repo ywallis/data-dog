@@ -801,3 +801,42 @@ def test_subtree_ids_follows_children_and_handles_a_parent_cycle(tmp_db):
         assert subtree_ids(s, 1) == {1, 2, 3, 4}
         assert subtree_ids(s, 5) == {5, 6}
         assert subtree_ids(s, 999) == {999}
+
+
+def test_page_upsert_reads_listings_once_per_page(tmp_db, category_html):
+    """Storing a page looks its listings up in one query, not one per article."""
+    from sqlalchemy import event
+
+    from data_dog.db.session import get_engine
+
+    _crawl(category_html)  # the second crawl finds every row stored
+    lookups = []
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        head = statement.lstrip().upper()
+        if head.startswith("SELECT") and "FROM LISTINGS" in head and "WHERE LISTINGS.ID" in head:
+            lookups.append(statement)
+
+    engine = get_engine()
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        client, _ = _crawl(category_html)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert len(client.page.articles) > 10
+    assert len(lookups) == client.calls - 1  # one per stored page; page 1 is fetched twice, stored once
+
+
+def test_article_twice_on_one_page_is_stored_once(tmp_db, category_html):
+    from sqlalchemy import func, select
+
+    from data_dog.db import Listing, PriceObservation, ScrapeRun, get_session
+
+    client = FakeClient(category_html)
+    client.page = client.page.model_copy(update={"articles": [*client.page.articles, client.page.articles[0]]})
+    run_id = Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
+    unique = len({a.id for a in client.page.articles})
+    with get_session() as session:
+        assert session.scalar(select(func.count()).select_from(Listing)) == unique
+        assert session.scalar(select(func.count()).select_from(PriceObservation)) == unique
+        assert session.get(ScrapeRun, run_id).items_new == unique
