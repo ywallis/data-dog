@@ -913,3 +913,22 @@ def test_resume_ignores_a_run_that_a_later_full_crawl_replaced(tmp_db, category_
     crawler = Crawler(client=FakeClient(category_html), progress=lambda m: None)
     assert crawler.find_resumable_run(slug) is None
     assert crawler.crawl_category(slug, resume=True) > done_id  # a new run, from page 1
+
+
+def test_listings_pages_share_one_total_and_one_order(tmp_db, category_html):
+    from data_dog.api import create_app
+
+    _crawl(category_html)
+    api = TestClient(create_app())
+    params = {"status": "any", "sort": "price_desc", "limit": 25}
+    pages = [api.get("/listings", params={**params, "offset": o}).json() for o in (0, 25, 50, 75)]
+    assert [p["total"] for p in pages] == [60, 60, 60, 60]  # also past the last row, where no row carries it
+    assert [len(p["items"]) for p in pages] == [25, 25, 10, 0]
+    ids = [i["id"] for p in pages for i in p["items"]]
+    whole = api.get("/listings", params={**params, "limit": 100}).json()
+    assert ids == [i["id"] for i in whole["items"]] and len(set(ids)) == 60
+    prices = [i["current_price"] for i in whole["items"] if i["current_price"] is not None]
+    assert prices == sorted(prices, reverse=True)
+    empty = api.get("/listings", params={"status": "any", "limit": 0}).json()
+    assert empty["total"] == 60 and empty["items"] == []
+    assert api.get("/listings", params={"q": "no such title anywhere"}).json()["total"] == 0
