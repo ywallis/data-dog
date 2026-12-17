@@ -63,7 +63,14 @@ class SrpPage(BaseModel):
 
     @property
     def category_id(self) -> int | None:
-        return self.breadcrumbs[-1].category_id if self.breadcrumbs else None
+        """Id of the requested category. Now and then ricardo serves a page without breadcrumbs
+        (14 of 92,000 closing passes on the live database); a category slug ends in its id, so
+        that is the fallback. Without it such a page made a refresh believe that the category
+        was never crawled, and a full crawl finish without closing anything."""
+        if self.breadcrumbs:
+            return self.breadcrumbs[-1].category_id
+        tail = self.slug.rsplit("-", 1)[-1]
+        return int(tail) if tail.isdigit() else None
 
 
 class ArticleImage(BaseModel):

@@ -913,3 +913,22 @@ def test_resume_ignores_a_run_that_a_later_full_crawl_replaced(tmp_db, category_
     crawler = Crawler(client=FakeClient(category_html), progress=lambda m: None)
     assert crawler.find_resumable_run(slug) is None
     assert crawler.crawl_category(slug, resume=True) > done_id  # a new run, from page 1
+
+
+def test_a_page_without_breadcrumbs_still_names_its_category(tmp_db, category_html):
+    """ricardo now and then leaves the breadcrumbs out. A refresh must stay a refresh then, not
+    take the category for never crawled and start a full crawl; and a run must keep its category."""
+    from data_dog.db import ScrapeRun, get_session
+
+    slug = "agrar-forst-bauen-79574"
+    client, _ = _crawl(category_html)
+    bare = client.page.model_copy(update={"breadcrumbs": [], "children": []})
+    assert bare.category_id == 79574
+    assert bare.model_copy(update={"slug": "no-id-here"}).category_id is None
+    client.page = bare
+    crawler = Crawler(client=client, progress=lambda m: None)
+    for run_id, kind in ((crawler.refresh_category(slug), "refresh"), (crawler.closing_pass(slug), "closing"),
+                         (crawler.crawl_category(slug), "full")):
+        with get_session() as s:
+            run = s.get(ScrapeRun, run_id)
+            assert (run.kind, run.status, run.category_id) == (kind, "done", 79574)
