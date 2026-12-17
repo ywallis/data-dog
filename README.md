@@ -207,7 +207,8 @@ interval, not the transfer. No `page_size` parameter changes the 60 items per pa
 
 **Resuming.** A failed run keeps everything it stored. `data-dog scrape <slug> --resume` continues
 the latest failed run of that slug from the next page, keeping its original start time so that
-listings seen before the failure are not closed as missing.
+listings seen before the failure are not closed as missing. Ctrl-C marks the run failed. A run
+whose process was killed stays `running`; `--resume` takes it too once it is stale.
 
 **Data source.** Category pages are Next.js app-router pages. The HTML embeds the full search
 response inside the React Server Component stream (`self.__next_f.push(...)`) as a dehydrated
