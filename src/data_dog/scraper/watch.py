@@ -4,7 +4,7 @@ Every ``every`` seconds a cheap refresh, a full crawl once per ``full_every`` se
 ``full_at`` (Zurich time; needed to detect listings bought now or withdrawn), and in between a
 closing pass every ``closing_every`` seconds for listings above each category's price floor.
 A rate limit with a long ``Retry-After`` ends the tick: the loop sleeps that long and then runs
-the interrupted pass again.
+the pass for the categories that did not have it yet.
 
 ``data-dog watch`` runs it in the foreground. ``data-dog serve`` runs it in a thread controlled
 from the dashboard (``PUT /watch``, ``DELETE /watch``), where it shares the scrape lock with the
@@ -183,6 +183,7 @@ class Watcher:
     def run(self) -> None:
         self.started_at = utcnow()
         last_pass = float("-inf")
+        had_pass: set[str] = set()  # categories done in a pass that a rate limit interrupted
         try:
             while not self._stopping:
                 cfg = self.config
@@ -193,6 +194,8 @@ class Watcher:
                 for slug in cfg.slugs:
                     if self._stopping:
                         break
+                    if pass_due and slug in had_pass:
+                        continue  # it had its pass before the rate limit; do not ask again so soon
                     try:
                         # with full_at the slot is checked every tick, so the crawl starts on time
                         if (pass_due or cfg.full_at is not None) and self.full_is_due(slug):
@@ -211,11 +214,14 @@ class Watcher:
                         break
                     except Exception as e:  # keep the loop alive; the run row has the error
                         self._say(f"{slug}: FAILED {e}")
+                    if pass_due:
+                        had_pass.add(slug)
                 if self._stopping:
                     break
                 if pass_due and not penalty:
                     last_pass = started
-                elif pass_due:  # the categories after the rate limit still wait for their pass
+                    had_pass.clear()
+                elif pass_due:  # the categories from the rate limit on still wait for their pass
                     self._pass_now = True
                 # after a rate limit the named wait, not the tick: the interrupted pass is due then
                 sleep = penalty or max(self._tick() - (time.monotonic() - started), 0.0)

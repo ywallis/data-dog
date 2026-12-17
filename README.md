@@ -120,7 +120,7 @@ On a 429 the client rotates the session, honours `Retry-After`, and grows its re
 again, so one bad minute does not slow a `watch` loop forever. A `Retry-After` above
 `DATADOG_MAX_RETRY_AFTER` (120 s) is not waited for inside the request: the run fails with
 `RateLimitedError` (resumable). `watch` then skips the categories left in the tick, sleeps that
-long, and runs the interrupted pass again.
+long, and runs the pass for the categories that did not have it yet.
 
 **Fewer requests beat faster requests.** A full pass of the watches category is 742 requests and
 brings back ~50 new and ~130 changed listings; the wall time is entirely the request interval.
