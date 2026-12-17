@@ -326,15 +326,46 @@ class Crawler:
         row = session.get(Listing, listing_id)
         if row is None:
             return False
+        now = utcnow()
         if reason is not None:
             row.enrich_reason = reason
         row.enrich_state = state
         row.enrich_error = error
-        row.enrich_retry_at = retry_at
-        row.enrich_updated_at = utcnow()
+        row.enrich_retry_at = retry_at if state == "queued" else None
+        row.enrich_updated_at = now
         if state == "done":
-            row.enriched_at = utcnow()
+            row.enriched_at = now
         return True
+
+    def _record_enrich_state(self, listing_id: str, state: str, *, error: str | None = None,
+                             retry_at: datetime | None = None) -> bool:
+        """Persist an enrichment state, retrying a transient database error so a state write from an
+        error handler cannot escape and abandon the row."""
+        for attempt in range(3):
+            try:
+                with get_session() as session:
+                    return self.set_enrich_state(
+                        session, listing_id, state, error=error, retry_at=retry_at
+                    )
+            except Exception:
+                if attempt == 2:
+                    log.exception("could not record enrich state %s for listing %s", state, listing_id)
+        return False
+
+    def _store_detail(self, detail: ArticleDetail) -> tuple[bool, Exception | None]:
+        """Store a fetched article page, retrying a transient database error so a paid solve is
+        not thrown away."""
+        last: Exception | None = None
+        for attempt in range(3):
+            try:
+                with get_session() as session:
+                    return self.store_article_detail(session, detail), None
+            except Exception as e:
+                last = e
+                if attempt == 2:
+                    log.exception("could not store article detail %s", detail.id)
+        assert last is not None
+        return False, last
 
     def enrich_listing(
         self, listing_id: str, *, lock: threading.Lock | None = None, progress: ProgressFn | None = None
@@ -349,45 +380,54 @@ class Crawler:
         attempts = max(1, settings.enrich_retries + 1)
         hold = lock or contextlib.nullcontext()
         delay = settings.enrich_backoff
-        last: Exception | None = None
-        retry_after: float | None = None
         for attempt in range(1, attempts + 1):
+            last: Exception | None = None
+            retry_after: float | None = None
             with hold:
                 try:
-                    detail = self.client.fetch_article_detail(listing_id)
                     with get_session() as session:
-                        self.store_article_detail(session, detail)
-                    tell(f"enrich {listing_id}: stored")
-                    return
+                        missing = session.get(Listing, listing_id) is None
+                    detail = None if missing else self.client.fetch_article_detail(listing_id)
                 except _RETRYABLE_ENRICH as e:
                     last, retry_after = e, getattr(e, "retry_after", None)
                 except Exception as e:  # a parse error or a layout change will not fix itself
-                    with get_session() as session:
-                        self.set_enrich_state(session, listing_id, "failed", error=f"{type(e).__name__}: {e}")
+                    self._record_enrich_state(listing_id, "failed", error=f"{type(e).__name__}: {e}")
                     tell(f"enrich {listing_id}: failed, {type(e).__name__}: {e}")
+                    return
+                else:
+                    if missing or detail is None:
+                        tell(f"enrich {listing_id}: skipped, no listing row")
+                        return
+                    stored, error = self._store_detail(detail)
+                    if error is not None:
+                        message = f"{type(error).__name__}: {error}"
+                        self._record_enrich_state(listing_id, "failed", error=message)
+                        tell(f"enrich {listing_id}: failed, {message}")
+                        return
+                    if not stored:
+                        tell(f"enrich {listing_id}: skipped, listing row is gone")
+                        return
+                    tell(f"enrich {listing_id}: stored")
                     return
             if attempt == attempts:
                 break
-            wait = min(max(delay, retry_after or 0.0), settings.enrich_backoff_max)
-            with get_session() as session:
-                self.set_enrich_state(
-                    session, listing_id, "queued",
-                    error=f"attempt {attempt}/{attempts}: {type(last).__name__}: {last}",
-                    retry_at=utcnow() + timedelta(seconds=wait),
-                )
+            wait = max(min(delay, settings.enrich_backoff_max), retry_after or 0.0)
+            self._record_enrich_state(
+                listing_id, "queued",
+                error=f"attempt {attempt}/{attempts}: {type(last).__name__}: {last}",
+                retry_at=utcnow() + timedelta(seconds=wait),
+            )
             tell(
                 f"enrich {listing_id}: rate limited ({type(last).__name__}: {last}); "
                 f"retry {attempt}/{attempts - 1} in {wait:.0f}s"
             )
             time.sleep(wait)
             delay *= 2
-        with get_session() as session:
-            self.set_enrich_state(
-                session,
-                listing_id,
-                "failed",
-                error=f"gave up after {attempts} attempts: {type(last).__name__}: {last}",
-            )
+        assert last is not None
+        self._record_enrich_state(
+            listing_id, "failed",
+            error=f"gave up after {attempts} attempts: {type(last).__name__}: {last}",
+        )
         tell(f"enrich {listing_id}: gave up after {attempts} attempts, {type(last).__name__}: {last}")
 
     def _register_leaf_categories(self, session: Session, articles: Iterable[Article], root_id: int | None) -> None:
