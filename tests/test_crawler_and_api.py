@@ -987,3 +987,36 @@ def test_resume_max_age_leaves_an_old_failed_run_alone(tmp_db, category_html):
     assert crawler.find_resumable_run(slug, max_age=3600) is None
     assert crawler.find_resumable_run(slug, max_age=0) is None
     assert crawler.crawl_category(slug, resume=True, resume_max_age=3600) > failed_id  # a new run
+
+
+def test_resume_only_continues_a_run_of_the_same_query(tmp_db, category_html):
+    """A failed crawl of one offer type must not be finished as a crawl of everything: the
+    listings of the other type would all count as missed."""
+    import pytest
+    from sqlalchemy import func, select
+
+    from data_dog.db import Listing, ScrapeRun, get_session
+
+    slug = "agrar-forst-bauen-79574"
+    _crawl(category_html)
+    broken = _FailingAfter(category_html, good=1)  # page 1, then the network is gone
+    with pytest.raises(RuntimeError):
+        Crawler(client=broken, progress=lambda m: None).crawl_category(slug, offer_type="fixed_price")
+    with get_session() as s:
+        failed = s.scalars(select(ScrapeRun).where(ScrapeRun.status == "failed")).one()
+        failed_id = failed.id
+        assert failed.params == "offer_type=fixed_price&sort=newest" and failed.pages_fetched == 1
+    crawler = Crawler(client=FakeClient(category_html), progress=lambda m: None)
+    assert crawler.find_resumable_run(slug, 3600, "sort=newest") is None
+    assert crawler.find_resumable_run(slug, 3600, "offer_type=fixed_price&sort=newest").id == failed_id
+
+    with get_session() as s:  # a run from before the column: by hand yes, automatically no
+        s.get(ScrapeRun, failed_id).params = None
+    assert crawler.find_resumable_run(slug, None, "sort=newest").id == failed_id
+    assert crawler.find_resumable_run(slug, 3600, "sort=newest") is None
+    with get_session() as s:
+        s.get(ScrapeRun, failed_id).params = "offer_type=fixed_price&sort=newest"
+
+    assert crawler.crawl_category(slug, resume=True, resume_max_age=3600) > failed_id  # the watch loop's call
+    with get_session() as s:
+        assert s.scalar(select(func.count()).select_from(Listing).where(Listing.missed_runs > 0)) == 0

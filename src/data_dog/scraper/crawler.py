@@ -60,6 +60,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode
 
 from curl_cffi.requests import RequestsError
 from sqlalchemy import and_, case, func, or_, select, update
@@ -616,12 +617,22 @@ class Crawler:
         except Exception:
             log.exception("could not mark run %s failed", run_id)
 
-    def find_resumable_run(self, slug: str, max_age: float | None = None) -> ScrapeRun | None:
+    def find_resumable_run(
+        self, slug: str, max_age: float | None = None, params: str | None = None
+    ) -> ScrapeRun | None:
         """Latest full run of ``slug`` that stopped early: ``failed``, or ``running`` without a
         heartbeat for ``stale_run_after`` seconds (its process was killed and could not say so).
         None when a full run completed after it: that crawl replaced it, and the rest of an old
         run would end as ``done`` with pages it never fetched. With ``max_age``, None too when
-        the run started more than that many seconds ago: what it stored then is old by now."""
+        the run started more than that many seconds ago: what it stored then is old by now. With
+        ``params`` (see ``ScrapeRun.params``) only a run of that same query counts, so a crawl of
+        one offer type is never finished as a crawl of everything, which would count every other
+        listing as missed. A run older than the column has no query stored: a resume by hand may
+        take it, as before, and an automatic one (``max_age``) does not."""
+        same_query = []
+        if params is not None:
+            same = ScrapeRun.params == params
+            same_query = [same if max_age is not None else or_(same, ScrapeRun.params.is_(None))]
         stale_before = utcnow() - timedelta(seconds=settings.stale_run_after)
         heartbeat = func.coalesce(ScrapeRun.updated_at, ScrapeRun.started_at)
         full = (ScrapeRun.slug == slug, ScrapeRun.kind == "full")
@@ -633,6 +644,7 @@ class Crawler:
                     *full,
                     ScrapeRun.id > (last_done or 0),
                     *([ScrapeRun.started_at >= utcnow() - timedelta(seconds=max_age)] if max_age is not None else []),
+                    *same_query,
                     or_(
                         ScrapeRun.status == "failed",
                         and_(ScrapeRun.status == "running", heartbeat < stale_before),
@@ -652,10 +664,12 @@ class Crawler:
         split into price slices at the price it had completed (its page count says nothing about
         where it was, because it adds up the pages of many queries). ``resume_max_age`` limits
         that to a run started at most that many seconds ago."""
+        params.setdefault("sort", settings.crawl_sort)
+        query = urlencode(sorted(params.items()))
         start_page = 1
         sliced_to: float | None = None
         run_id: int | None = None
-        if resume and (prev := self.find_resumable_run(slug, resume_max_age)) is not None:
+        if resume and (prev := self.find_resumable_run(slug, resume_max_age, query)) is not None:
             run_id, sliced_to = prev.id, prev.sliced_to
             start_page = prev.pages_fetched + 1 if sliced_to is None else 1
             with get_session() as session:
@@ -666,11 +680,10 @@ class Crawler:
             self.progress(f"{slug}: resuming run {run_id} at {where}")
         if run_id is None:
             with get_session() as session:
-                run = ScrapeRun(slug=slug, started_at=utcnow())
+                run = ScrapeRun(slug=slug, started_at=utcnow(), params=query)
                 session.add(run)
                 session.flush()
                 run_id = run.id
-        params.setdefault("sort", settings.crawl_sort)
         try:
             first = self.client.fetch_category_page(slug, 1, **params)
             cid = first.category_id

@@ -208,6 +208,9 @@ class ScrapeRun(Base):
     # set when a full crawl is split into price slices: every listing priced up to this many CHF
     # is stored, so a resume continues from this price. NULL for a crawl that pages one query.
     sliced_to: Mapped[float | None] = mapped_column(Float)
+    # the query of a full crawl (sort order and filters, url-encoded, sorted by key), so a resume
+    # continues a run only with the query that started it. NULL for runs older than the column.
+    params: Mapped[str | None] = mapped_column(Text)
     items_seen: Mapped[int] = mapped_column(Integer, default=0)
     items_new: Mapped[int] = mapped_column(Integer, default=0)
     items_changed: Mapped[int] = mapped_column(Integer, default=0)

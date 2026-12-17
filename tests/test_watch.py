@@ -3,6 +3,7 @@
 import importlib
 import threading
 import time
+from datetime import timedelta
 
 from fastapi.testclient import TestClient
 
@@ -172,3 +173,18 @@ def test_an_enabled_watch_starts_again_with_the_api(tmp_db, monkeypatch):
     monkeypatch.setattr(app_module, "_watch_thread", None)
     with TestClient(app) as api:
         assert not api.get("/watch").json()["running"]
+
+
+def test_with_full_at_a_run_from_before_the_slot_is_not_resumed(tmp_db):
+    """It would end as done with a start time before the slot, and the slot's crawl would run twice."""
+    from datetime import UTC
+
+    from data_dog import config
+    from data_dog.scraper import utcnow
+    from data_dog.scraper.watch import ZURICH
+
+    plain = Watcher(WatchConfig(slugs=["a-1"]), crawler=FakeCrawler())
+    assert plain._resume_max_age() == config.settings.watch_resume_max_age
+    slot = (utcnow().replace(tzinfo=UTC).astimezone(ZURICH) - timedelta(minutes=10)).strftime("%H:%M")
+    age = Watcher(WatchConfig(slugs=["a-1"], full_at=slot), crawler=FakeCrawler())._resume_max_age()
+    assert 9 * 60 <= age <= 11 * 60

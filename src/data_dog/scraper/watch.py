@@ -162,9 +162,7 @@ class Watcher:
                 if action == "full":
                     # a full crawl that a rate limit, an error or a stop ended goes on where it
                     # was, instead of spending its hundreds of requests again from the first page
-                    run_id = self.crawler.crawl_category(
-                        slug, resume=True, resume_max_age=settings.watch_resume_max_age
-                    )
+                    run_id = self.crawler.crawl_category(slug, resume=True, resume_max_age=self._resume_max_age())
                 elif action == "refresh":
                     run_id = self.crawler.refresh_category(slug)
                 else:
@@ -175,6 +173,16 @@ class Watcher:
             finally:
                 self.last[slug] = SlugResult(action, started, utcnow(), run_id, error)
                 self.current_slug, self.activity = None, "idle"
+
+    def _resume_max_age(self) -> float:
+        """How old a failed full crawl may be to go on with it. With ``full_at`` never one from
+        before the slot: it would end as done with a start time before the slot, so the crawl of
+        the slot would still be due and would run a second time."""
+        max_age = settings.watch_resume_max_age
+        if self.config.full_at is not None:
+            now = utcnow()
+            max_age = min(max_age, (now - last_full_slot(self.config.full_at, now)).total_seconds())
+        return max_age
 
     def _tick(self) -> int:
         cfg = self.config
