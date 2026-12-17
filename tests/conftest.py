@@ -70,3 +70,15 @@ def deleted_article_html() -> str:
     """An auction the seller withdrew before its end date, in the RSC page format (2026-12-16)."""
     with gzip.open(FIXTURES / "rolex-oyster-deleted.article.html.gz", "rt", encoding="utf-8") as f:
         return f.read()
+
+
+@pytest.fixture(autouse=True)
+def inline_jobs(monkeypatch):
+    """The API starts crawls and enrichments in threads; run them inline so a test sees the
+    result when the request returns. Returns the real function for a test of the threading."""
+    import importlib
+
+    app_module = importlib.import_module("data_dog.api.app")
+    real = app_module._spawn
+    monkeypatch.setattr(app_module, "_spawn", lambda target, *args: target(*args))
+    return real

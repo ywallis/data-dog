@@ -19,7 +19,7 @@ from functools import cache
 from pathlib import Path
 from typing import Literal
 
-from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
@@ -208,6 +208,14 @@ _jobs: deque[JobOut] = deque(maxlen=100)  # newest last; what POST /scrape queue
 _job_ids = itertools.count(1)
 
 
+def _spawn(target, *args) -> None:
+    """Run a ricardo job in a thread of its own. A job waits for the scrape lock, crawls for
+    hours or sleeps out a backoff, so it must not sit in the pool that serves requests: as a
+    FastAPI background task each one held one of that pool's 40 threads, and 40 waiting jobs
+    stopped every endpoint from answering."""
+    threading.Thread(target=target, args=args, name=target.__name__.strip("_"), daemon=True).start()
+
+
 def _queue_job(slug: str, mode: str) -> JobOut:
     job = JobOut(id=next(_job_ids), slug=slug, mode=mode, state="queued", queued_at=utcnow(),
                  started_at=None, finished_at=None, error=None)
@@ -368,7 +376,7 @@ def _schedule_enrich(listing_id: str) -> None:
         if listing_id in _active_enrich:
             return
         _active_enrich.add(listing_id)
-    threading.Thread(target=_run_enrich, args=(listing_id,), daemon=True).start()
+    _spawn(_run_enrich, listing_id)
 
 
 _VERIFY = Listing.enrich_reason == "verify"
@@ -784,7 +792,6 @@ def create_app() -> FastAPI:
     @app.post("/scrape/{slug}", status_code=202)
     def trigger_scrape(
         slug: str,
-        background: BackgroundTasks,
         mode: Literal["full", "refresh", "closing"] = Query(
             "full",
             description="full: every listing (slow, detects gone); refresh: new + ending-soon only (a few requests); "
@@ -794,7 +801,7 @@ def create_app() -> FastAPI:
         """Queue a crawl of a category slug, e.g. ``agrar-forst-bauen-79574``. Crawls run one at a
         time per API process; ``GET /scrape/queue`` shows where this one stands."""
         job = _queue_job(slug, mode)
-        background.add_task(_run_crawl, job)
+        _spawn(_run_crawl, job)
         return {"queued": slug, "mode": mode, "job_id": job.id}
 
     @app.get("/scrape/queue", response_model=list[JobOut])
@@ -833,7 +840,7 @@ def create_app() -> FastAPI:
         return _watch_out()
 
     @app.post("/enrich/{listing_id}", status_code=202)
-    def trigger_enrich(listing_id: str, background: BackgroundTasks):
+    def trigger_enrich(listing_id: str):
         """Queue an article-page fetch for one listing (tens of seconds), then store its
         description HTML, image gallery and attributes. Jobs run one at a time, never alongside a
         crawl. The listing must already exist from a crawl; an article page is expensive to
@@ -856,7 +863,7 @@ def create_app() -> FastAPI:
             row.enrich_error = None
             row.enrich_retry_at = None
             row.enrich_updated_at = utcnow()
-        background.add_task(_run_enrich, listing_id)
+        _spawn(_run_enrich, listing_id)
         return {"queued": listing_id, "enrich_state": "queued"}
 
     @app.get("/enrich", response_model=EnrichmentsPage)
