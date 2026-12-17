@@ -39,10 +39,21 @@ def get_engine(db_path: Path | str | None = None):
                 cur.close()
         else:
             # pre_ping replaces connections the server dropped while a long watch loop slept
-            _engine = create_engine(url, future=True, pool_pre_ping=True)
+            _engine = create_engine(url, future=True, pool_pre_ping=True, connect_args=_connect_args(url))
 
         _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False, future=True)
     return _engine
+
+
+def _connect_args(url: str) -> dict:
+    """psycopg 3 prepares a statement on the server after five runs on a connection, and
+    Postgres may then plan it once for every parameter (a generic plan). For the title search
+    that plan always takes the trigram index, also for a query of one or two characters, which
+    has no trigram: the search then reads the whole index and every row, four times slower than
+    a plain scan. Without prepared statements each search is planned for its own text."""
+    from sqlalchemy.engine import make_url
+
+    return {"prepare_threshold": None} if make_url(url).get_driver_name() == "psycopg" else {}
 
 
 def init_db(db_path: Path | str | None = None) -> None:
@@ -56,20 +67,32 @@ def _ensure_title_search_index(engine) -> None:
     """A trigram index for the title search of ``GET /listings?q=`` on Postgres. Without it every
     search reads the title of each listing that passes the other filters, and that search is
     most of what the API is asked. ``Listing.title.icontains`` compiles to ``title ILIKE`` on
-    Postgres, which a trigram index on the column serves. A query of one or two characters has no trigram and
-    still scans. Not being allowed to create the extension is not an error: search stays slow."""
+    Postgres, which a trigram index on the column serves. A query of one or two characters has
+    no trigram and scans (see ``_connect_args``). Not being allowed to create the extension is
+    not an error: search stays slow."""
     if engine.dialect.name != "postgresql" or not settings.title_search_index:
         return
     from sqlalchemy import text
 
+    exists = text("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = :name")
+    name = {"name": "ix_listings_title_trgm"}
+    with engine.connect() as conn:
+        # CREATE INDEX IF NOT EXISTS locks the table against writes even when the index is there,
+        # so a command started during a crawl would wait for it and hold up every other writer
+        if conn.scalar(exists, name):
+            return
     try:
         with engine.begin() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '30s'"))  # never hang a start on a lock
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
             conn.execute(text(
                 "CREATE INDEX IF NOT EXISTS ix_listings_title_trgm ON listings USING gin (title gin_trgm_ops)"
             ))
     except Exception as e:
-        log.warning("no trigram index for title search (%s); searches scan the listings", e)
+        with engine.connect() as conn:
+            if conn.scalar(exists, name):  # another process that started at the same time built it
+                return
+        log.warning("no trigram index for title search (%s: %s); searches scan the listings", type(e).__name__, e)
 
 
 # statements that run once, right after _migrate adds the column they belong to
