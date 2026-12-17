@@ -209,7 +209,9 @@ interval, not the transfer. No `page_size` parameter changes the 60 items per pa
 **Resuming.** A failed run keeps everything it stored. `data-dog scrape <slug> --resume` continues
 the latest failed run of that slug, keeping its original start time so that listings seen before
 the failure are not closed as missing. A run that paged one query goes on at the next page. A run
-that was split into price slices goes on at the price it had completed (`scrape_runs.sliced_to`). Ctrl-C marks the run failed. A run
+that was split into price slices goes on at the price it had completed (`scrape_runs.sliced_to`).
+The watch loop resumes a failed full crawl by itself when the run started at most
+`DATADOG_WATCH_RESUME_MAX_AGE` seconds ago (6 hours); an older one starts again from the first page. Ctrl-C marks the run failed. A run
 whose process was killed stays `running`; `--resume` takes it too once it is stale.
 
 **Data source.** Category pages are Next.js app-router pages. The HTML embeds the full search

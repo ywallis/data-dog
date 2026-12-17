@@ -160,7 +160,11 @@ class Watcher:
             started, run_id, error = utcnow(), None, None
             try:
                 if action == "full":
-                    run_id = self.crawler.crawl_category(slug)
+                    # a full crawl that a rate limit, an error or a stop ended goes on where it
+                    # was, instead of spending its hundreds of requests again from the first page
+                    run_id = self.crawler.crawl_category(
+                        slug, resume=True, resume_max_age=settings.watch_resume_max_age
+                    )
                 elif action == "refresh":
                     run_id = self.crawler.refresh_category(slug)
                 else:

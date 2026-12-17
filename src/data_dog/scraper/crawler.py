@@ -616,11 +616,12 @@ class Crawler:
         except Exception:
             log.exception("could not mark run %s failed", run_id)
 
-    def find_resumable_run(self, slug: str) -> ScrapeRun | None:
+    def find_resumable_run(self, slug: str, max_age: float | None = None) -> ScrapeRun | None:
         """Latest full run of ``slug`` that stopped early: ``failed``, or ``running`` without a
         heartbeat for ``stale_run_after`` seconds (its process was killed and could not say so).
         None when a full run completed after it: that crawl replaced it, and the rest of an old
-        run would end as ``done`` with pages it never fetched."""
+        run would end as ``done`` with pages it never fetched. With ``max_age``, None too when
+        the run started more than that many seconds ago: what it stored then is old by now."""
         stale_before = utcnow() - timedelta(seconds=settings.stale_run_after)
         heartbeat = func.coalesce(ScrapeRun.updated_at, ScrapeRun.started_at)
         full = (ScrapeRun.slug == slug, ScrapeRun.kind == "full")
@@ -631,6 +632,7 @@ class Crawler:
                 .where(
                     *full,
                     ScrapeRun.id > (last_done or 0),
+                    *([ScrapeRun.started_at >= utcnow() - timedelta(seconds=max_age)] if max_age is not None else []),
                     or_(
                         ScrapeRun.status == "failed",
                         and_(ScrapeRun.status == "running", heartbeat < stale_before),
@@ -639,18 +641,21 @@ class Crawler:
                 .order_by(ScrapeRun.id.desc())
             ).first()
 
-    def crawl_category(self, slug: str, resume: bool = False, **params: str) -> int:
+    def crawl_category(
+        self, slug: str, resume: bool = False, resume_max_age: float | None = None, **params: str
+    ) -> int:
         """Crawl one category (and its subtree). Returns the scrape run id.
 
         With ``resume=True`` the latest failed or stale run of ``slug`` is continued, keeping its
         original start time so listings seen earlier in that run are not closed as missing: a run
         that paged one query goes on at the page after the last one it stored, and a run that was
         split into price slices at the price it had completed (its page count says nothing about
-        where it was, because it adds up the pages of many queries)."""
+        where it was, because it adds up the pages of many queries). ``resume_max_age`` limits
+        that to a run started at most that many seconds ago."""
         start_page = 1
         sliced_to: float | None = None
         run_id: int | None = None
-        if resume and (prev := self.find_resumable_run(slug)) is not None:
+        if resume and (prev := self.find_resumable_run(slug, resume_max_age)) is not None:
             run_id, sliced_to = prev.id, prev.sliced_to
             start_page = prev.pages_fetched + 1 if sliced_to is None else 1
             with get_session() as session:

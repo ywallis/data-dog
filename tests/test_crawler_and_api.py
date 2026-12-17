@@ -970,3 +970,20 @@ def test_resume_of_a_sliced_crawl_continues_at_the_price_it_reached(tmp_db, cate
         run = s.get(ScrapeRun, run_id)
         assert run.status == "done" and run.sliced_to == config.settings.price_ceiling
         assert s.scalar(select(func.count()).select_from(Listing)) == 60  # nothing was left out
+
+
+def test_resume_max_age_leaves_an_old_failed_run_alone(tmp_db, category_html):
+    from data_dog.db import ScrapeRun, get_session
+    from data_dog.scraper import utcnow
+
+    slug = "agrar-forst-bauen-79574"
+    with get_session() as session:
+        run = ScrapeRun(slug=slug, started_at=utcnow() - timedelta(hours=2), status="failed", pages_fetched=1)
+        session.add(run)
+        session.flush()
+        failed_id = run.id
+    crawler = Crawler(client=FakeClient(category_html), progress=lambda m: None)
+    assert crawler.find_resumable_run(slug, max_age=3 * 3600).id == failed_id
+    assert crawler.find_resumable_run(slug, max_age=3600) is None
+    assert crawler.find_resumable_run(slug, max_age=0) is None
+    assert crawler.crawl_category(slug, resume=True, resume_max_age=3600) > failed_id  # a new run
