@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     # complete crawls without seeing it. Even shallow pagination misses ~0.8% of a big category
     # per pass, and one miss says little; two in a row is rare unless the listing really left.
     gone_after_misses: int = 2
+    # The watch loop continues a full crawl that failed (a rate limit, a network error, a stop)
+    # instead of starting it again, as long as that run started at most this many seconds ago.
+    # After that what it stored is too old to count as seen by this crawl. 0 = always start again.
+    watch_resume_max_age: float = 6 * 3600
     # Incremental refresh: re-fetch listings that ended, or end, within this many seconds of the
     # refresh. Bids land in the last hours of an auction; older listings do not move.
     refresh_horizon: float = 2 * 3600

@@ -3,6 +3,7 @@
 import importlib
 import threading
 import time
+from datetime import timedelta
 
 from fastapi.testclient import TestClient
 
@@ -25,7 +26,8 @@ class FakeCrawler:
             raise self.fail[slug]
         return len(self.calls)
 
-    def crawl_category(self, slug):
+    def crawl_category(self, slug, resume=False, resume_max_age=None):
+        self.resume = (resume, resume_max_age)
         return self._do("full", slug)
 
     def refresh_category(self, slug):
@@ -55,6 +57,7 @@ def test_first_tick_crawls_unknown_categories_then_closing_passes(tmp_db):
     run_ticks(w, 2)
     # never crawled, so a full crawl is due; the next tick is within the hour: closing passes
     assert crawler.calls[:4] == [("full", "a-1"), ("full", "b-2"), ("closing", "a-1"), ("closing", "b-2")]
+    assert crawler.resume == (True, 6 * 3600)  # a failed full crawl goes on, if it is recent
     assert w.last["a-1"].action in ("full", "closing") and w.last["a-1"].error is None
     assert w.activity == "stopped"
 
@@ -90,7 +93,7 @@ def test_a_rate_limit_ends_the_tick_and_the_pass_runs_again_after_the_wait(tmp_d
 def test_stop_aborts_a_pass_at_its_next_progress_message(tmp_db):
     crawler = FakeCrawler()
     w = Watcher(WatchConfig(slugs=["a-1", "b-2"]), crawler=crawler)
-    crawler.crawl_category = lambda slug: (w.stop(), crawler.progress("page 10"))  # stop arrives mid-pass
+    crawler.crawl_category = lambda slug, **kw: (w.stop(), crawler.progress("page 10"))  # stop arrives mid-pass
     w.run()
     assert "a-1" in w.last and "watch stopped" in w.last["a-1"].error
     assert "b-2" not in w.last
@@ -171,3 +174,18 @@ def test_an_enabled_watch_starts_again_with_the_api(tmp_db, monkeypatch):
     monkeypatch.setattr(app_module, "_watch_thread", None)
     with TestClient(app) as api:
         assert not api.get("/watch").json()["running"]
+
+
+def test_with_full_at_a_run_from_before_the_slot_is_not_resumed(tmp_db):
+    """It would end as done with a start time before the slot, and the slot's crawl would run twice."""
+    from datetime import UTC
+
+    from data_dog import config
+    from data_dog.scraper import utcnow
+    from data_dog.scraper.watch import ZURICH
+
+    plain = Watcher(WatchConfig(slugs=["a-1"]), crawler=FakeCrawler())
+    assert plain._resume_max_age() == config.settings.watch_resume_max_age
+    slot = (utcnow().replace(tzinfo=UTC).astimezone(ZURICH) - timedelta(minutes=10)).strftime("%H:%M")
+    age = Watcher(WatchConfig(slugs=["a-1"], full_at=slot), crawler=FakeCrawler())._resume_max_age()
+    assert 9 * 60 <= age <= 11 * 60
