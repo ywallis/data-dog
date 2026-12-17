@@ -28,6 +28,9 @@ _ACCEPT_LANGUAGE = "de-CH,de;q=0.9,en;q=0.5"
 _CHALLENGE_MARKER = "check the box below"
 _POLL_INTERVAL = 0.5
 _CLICK_INTERVAL = 5.0
+# on top of the caller's timeout: Chrome start, the user agent and the navigation (seconds)
+_SETUP_ALLOWANCE = 45.0
+_STOP_TIMEOUT = 10.0
 
 
 class ClearanceError(RuntimeError):
@@ -76,18 +79,29 @@ def solve_clearance(url: str, *, timeout_s: float = 60.0) -> Clearance:
 
 
 async def _solve(uc, url: str, timeout_s: float) -> Clearance:
-    browser = await uc.start(headless=True)
+    """``timeout_s`` bounds the wait for the result only. Starting Chrome and each CDP call before
+    that have no limit of their own, and a Chrome that hangs there would hold the scrape lock
+    forever, so the whole solve also has a hard deadline of ``_SETUP_ALLOWANCE`` seconds more."""
+    browser = None
+    limit = timeout_s + _SETUP_ALLOWANCE
     try:
-        tab = browser.main_tab or await browser.get("about:blank", new_tab=True)
-        user_agent = await _headed_user_agent(tab)
-        await tab.set_user_agent(user_agent=user_agent, accept_language=_ACCEPT_LANGUAGE)
-        await _navigate(tab, url)
-        cookie, page_html = await _await_result(browser, tab, timeout_s)
+        async with asyncio.timeout(limit) as deadline:
+            browser = await uc.start(headless=True)
+            tab = browser.main_tab or await browser.get("about:blank", new_tab=True)
+            user_agent = await _headed_user_agent(tab)
+            await tab.set_user_agent(user_agent=user_agent, accept_language=_ACCEPT_LANGUAGE)
+            await _navigate(tab, url)
+            cookie, page_html = await _await_result(browser, tab, timeout_s)
+    except TimeoutError as e:
+        if not deadline.expired():
+            raise
+        raise ClearanceError(f"the browser did not answer within {limit:.0f}s") from e
     finally:
-        try:
-            await browser.stop()
-        except Exception as e:  # a cleanup error must not mask the solve result
-            log.debug("could not stop the browser cleanly: %s", e)
+        if browser is not None:
+            try:
+                await asyncio.wait_for(browser.stop(), _STOP_TIMEOUT)
+            except Exception as e:  # a cleanup error or a hung stop must not mask the solve result
+                log.debug("could not stop the browser cleanly: %r", e)
     log.info(
         "solved the challenge (cookie %s, article page %s, user agent %s)",
         "yes" if cookie else "no",
