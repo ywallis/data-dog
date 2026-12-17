@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     # SQLite file at db_path is used.
     database_url: str | None = None
     db_path: Path = Path("data-dog.db")
+    # On Postgres, create the pg_trgm extension and a trigram index on the listing titles at
+    # startup, so GET /listings?q= does not read every title. false leaves the database as it is.
+    title_search_index: bool = True
     base_url: str = "https://www.ricardo.ch"
     locale: str = "de"
     # TLS fingerprint to impersonate; plain curl/requests get a Cloudflare challenge.
