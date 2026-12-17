@@ -133,6 +133,18 @@ def test_dashboard_page_is_served_and_hidden_from_the_schema(tmp_db):
     assert "/dashboard" not in api.get("/openapi.json").json()["paths"]
 
 
+def test_dashboard_page_is_served_identically_on_repeat_requests(tmp_db):
+    from data_dog.api import create_app
+
+    api = TestClient(create_app())
+    first = api.get("/dashboard")
+    second = api.get("/dashboard")
+    assert first.status_code == 200 and second.status_code == 200
+    assert "text/html" in first.headers["content-type"]
+    assert "text/html" in second.headers["content-type"]
+    assert first.text == second.text
+
+
 def test_enrich_list_shows_requested_listings_newest_first_with_counts(tmp_db, monkeypatch):
     import importlib
 
