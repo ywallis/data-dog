@@ -205,6 +205,9 @@ class ScrapeRun(Base):
     # closing: only listings above the category's outcome price floor ending within minutes (never flags gone)
     kind: Mapped[str] = mapped_column(String, default="full", server_default="full")
     pages_fetched: Mapped[int] = mapped_column(Integer, default=0)
+    # set when a full crawl is split into price slices: every listing priced up to this many CHF
+    # is stored, so a resume continues from this price. NULL for a crawl that pages one query.
+    sliced_to: Mapped[float | None] = mapped_column(Float)
     items_seen: Mapped[int] = mapped_column(Integer, default=0)
     items_new: Mapped[int] = mapped_column(Integer, default=0)
     items_changed: Mapped[int] = mapped_column(Integer, default=0)

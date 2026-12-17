@@ -913,3 +913,60 @@ def test_resume_ignores_a_run_that_a_later_full_crawl_replaced(tmp_db, category_
     crawler = Crawler(client=FakeClient(category_html), progress=lambda m: None)
     assert crawler.find_resumable_run(slug) is None
     assert crawler.crawl_category(slug, resume=True) > done_id  # a new run, from page 1
+
+
+class _FailingAfter(FakeClient):
+    """Serves ``good`` pages, then the network is gone."""
+
+    def __init__(self, html, good):
+        super().__init__(html)
+        self.good = good
+
+    def fetch_category_page(self, slug, page=1, **params):
+        if self.calls >= self.good:
+            raise RuntimeError("network down")
+        return super().fetch_category_page(slug, page, **params)
+
+
+class _Recording(FakeClient):
+    def __init__(self, html):
+        super().__init__(html)
+        self.requests = []
+
+    def fetch_category_page(self, slug, page=1, **params):
+        self.requests.append((page, dict(params)))
+        return super().fetch_category_page(slug, page, **params)
+
+
+def test_resume_of_a_sliced_crawl_continues_at_the_price_it_reached(tmp_db, category_html, monkeypatch):
+    import pytest
+    from sqlalchemy import func, select
+
+    from data_dog import config
+    from data_dog.db import Listing, ScrapeRun, get_session
+
+    slug = "agrar-forst-bauen-79574"
+    monkeypatch.setattr(config.settings, "max_items_per_query", 12)  # force slicing of the 60-item fixture
+    fresh = _Recording(category_html)
+    Crawler(client=fresh, progress=lambda m: None).crawl_category(slug)
+    with get_session() as s:
+        s.execute(Listing.__table__.delete())
+
+    broken = _FailingAfter(category_html, good=len(fresh.requests) // 2)
+    with pytest.raises(RuntimeError):
+        Crawler(client=broken, progress=lambda m: None).crawl_category(slug)
+    with get_session() as s:
+        run = s.scalars(select(ScrapeRun).where(ScrapeRun.status == "failed")).one()
+        run_id, reached, stored = run.id, run.sliced_to, s.scalar(select(func.count()).select_from(Listing))
+    assert reached is not None and reached > 0 and 0 < stored < 60
+
+    again = _Recording(category_html)
+    assert Crawler(client=again, progress=lambda m: None).crawl_category(slug, resume=True) == run_id
+    sliced = again.requests[1:]  # after page 1 of the category itself
+    # every request goes on from the reached price; none pages the unsliced query from the page count
+    assert sliced and all(float(p["range_filters.price.min"]) >= reached for _, p in sliced)
+    assert len(again.requests) < len(fresh.requests)
+    with get_session() as s:
+        run = s.get(ScrapeRun, run_id)
+        assert run.status == "done" and run.sliced_to == config.settings.price_ceiling
+        assert s.scalar(select(func.count()).select_from(Listing)) == 60  # nothing was left out

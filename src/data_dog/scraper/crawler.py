@@ -501,10 +501,21 @@ class Crawler:
         return {"range_filters.price.min": _fmt_price(lo), "range_filters.price.max": _fmt_price(hi)}
 
     def _crawl_slices(
-        self, slug: str, run_id: int, lo: float, hi: float, extra: dict[str, str], depth: int = 0
+        self, slug: str, run_id: int, lo: float, hi: float, extra: dict[str, str], depth: int = 0,
+        part: bool = False,
     ) -> None:
         """Crawl listings of ``slug`` priced in [lo, hi], splitting the range until each query is
-        small enough for stable pagination."""
+        small enough for stable pagination. Ranges are crawled in ascending order, so when one is
+        complete the run records ``hi`` as the price a resume continues from. ``part`` marks a
+        call that covers one offer type only, which completes nothing by itself."""
+        self._crawl_range(slug, run_id, lo, hi, extra, depth)
+        if not part:
+            with get_session() as session:
+                session.execute(update(ScrapeRun).where(ScrapeRun.id == run_id).values(sliced_to=hi))
+
+    def _crawl_range(
+        self, slug: str, run_id: int, lo: float, hi: float, extra: dict[str, str], depth: int
+    ) -> None:
         params = {**extra, **self._price_params(lo, hi)}
         first = self.client.fetch_category_page(slug, 1, **params)
         total = first.total_articles_count
@@ -529,7 +540,7 @@ class Crawler:
                 self._paginate(slug, first, run_id, label=label, **params)
                 return
             for ot in ("auction", "fixed_price"):
-                self._crawl_slices(slug, run_id, lo, hi, {**extra, "offer_type": ot}, depth + 1)
+                self._crawl_slices(slug, run_id, lo, hi, {**extra, "offer_type": ot}, depth + 1, part=True)
             return
         # geometric midpoint: prices span 0.05 .. 10^8 and are log-distributed
         mid = round((max(lo, 0.05) * hi) ** 0.5, 2)
@@ -631,18 +642,23 @@ class Crawler:
     def crawl_category(self, slug: str, resume: bool = False, **params: str) -> int:
         """Crawl one category (and its subtree). Returns the scrape run id.
 
-        With ``resume=True`` the latest failed or stale run of ``slug`` is continued from the page after the
-        last one it stored, keeping its original start time so listings seen earlier in that run
-        are not closed as missing."""
+        With ``resume=True`` the latest failed or stale run of ``slug`` is continued, keeping its
+        original start time so listings seen earlier in that run are not closed as missing: a run
+        that paged one query goes on at the page after the last one it stored, and a run that was
+        split into price slices at the price it had completed (its page count says nothing about
+        where it was, because it adds up the pages of many queries)."""
         start_page = 1
+        sliced_to: float | None = None
         run_id: int | None = None
         if resume and (prev := self.find_resumable_run(slug)) is not None:
-            run_id, start_page = prev.id, prev.pages_fetched + 1
+            run_id, sliced_to = prev.id, prev.sliced_to
+            start_page = prev.pages_fetched + 1 if sliced_to is None else 1
             with get_session() as session:
                 run = session.get(ScrapeRun, run_id)
                 run.status, run.error, run.finished_at = "running", None, None
                 run.updated_at = utcnow()  # alive again: not stale, so no second resume takes it
-            self.progress(f"{slug}: resuming run {run_id} at page {start_page}")
+            where = f"page {start_page}" if sliced_to is None else f"{_fmt_price(sliced_to)} CHF"
+            self.progress(f"{slug}: resuming run {run_id} at {where}")
         if run_id is None:
             with get_session() as session:
                 run = ScrapeRun(slug=slug, started_at=utcnow())
@@ -661,12 +677,16 @@ class Crawler:
                 self.refresh_counts(session, first)
             capacity = first.page_size * first.backend_page_limit
             self.progress(f"{slug}: {first.total_articles_count} items reported")
-            if first.total_articles_count <= settings.max_items_per_query or start_page > 1:
+            if sliced_to is not None:
+                self._crawl_slices(slug, run_id, sliced_to, settings.price_ceiling, dict(params))
+            elif first.total_articles_count <= settings.max_items_per_query or start_page > 1:
                 # small enough for stable pagination in one query (resume keeps the original plan)
                 self._paginate(slug, first, run_id, start_page=start_page, **params)
             elif first.total_articles_count <= capacity or not first.children:
                 if first.total_articles_count > capacity:
                     log.warning("%s exceeds backend capacity and has no children; results truncated", slug)
+                with get_session() as session:  # from here on a resume goes by price, not by page
+                    session.execute(update(ScrapeRun).where(ScrapeRun.id == run_id).values(sliced_to=0.0))
                 self._crawl_slices(slug, run_id, 0.0, settings.price_ceiling, dict(params))
             else:
                 # Too big for one query: walk the children instead. Each child gets its own run.

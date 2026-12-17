@@ -207,8 +207,9 @@ instead of 910 KB, same data, parseable by `find_srp_data` directly) but wall ti
 interval, not the transfer. No `page_size` parameter changes the 60 items per page.
 
 **Resuming.** A failed run keeps everything it stored. `data-dog scrape <slug> --resume` continues
-the latest failed run of that slug from the next page, keeping its original start time so that
-listings seen before the failure are not closed as missing. Ctrl-C marks the run failed. A run
+the latest failed run of that slug, keeping its original start time so that listings seen before
+the failure are not closed as missing. A run that paged one query goes on at the next page. A run
+that was split into price slices goes on at the price it had completed (`scrape_runs.sliced_to`). Ctrl-C marks the run failed. A run
 whose process was killed stays `running`; `--resume` takes it too once it is stale.
 
 **Data source.** Category pages are Next.js app-router pages. The HTML embeds the full search
