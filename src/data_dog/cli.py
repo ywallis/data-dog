@@ -43,7 +43,7 @@ def scrape(
     offer_type: str | None = typer.Option(
         None, help="auction | fixed_price (partial crawl; does not close missing listings)"
     ),
-    resume: bool = typer.Option(False, help="continue the latest failed run of each slug from where it stopped"),
+    resume: bool = typer.Option(False, help="continue the latest failed or stale run of each slug"),
 ):
     """Crawl one or more categories (including their sub-categories) and store all prices."""
     from .scraper import Crawler

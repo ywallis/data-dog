@@ -840,3 +840,76 @@ def test_article_twice_on_one_page_is_stored_once(tmp_db, category_html):
         assert session.scalar(select(func.count()).select_from(Listing)) == unique
         assert session.scalar(select(func.count()).select_from(PriceObservation)) == unique
         assert session.get(ScrapeRun, run_id).items_new == unique
+
+
+class _InterruptingClient(FakeClient):
+    """Serves page 1, then the user presses Ctrl-C."""
+
+    def fetch_category_page(self, slug, page=1, **params):
+        if self.calls >= 1:
+            raise KeyboardInterrupt
+        p = super().fetch_category_page(slug, page, **params)
+        return p.model_copy(update={"total_articles_count": 10 * len(p.articles)})
+
+
+def test_ctrl_c_marks_the_run_failed_and_resume_continues_it(tmp_db, category_html):
+    import pytest
+
+    from data_dog.db import ScrapeRun, get_session
+
+    slug = "agrar-forst-bauen-79574"
+    crawler = Crawler(client=_InterruptingClient(category_html), progress=lambda m: None)
+    with pytest.raises(KeyboardInterrupt):
+        crawler.crawl_category(slug)
+    with get_session() as session:
+        run = session.scalars(select_runs()).one()
+        assert run.status == "failed" and run.error == "KeyboardInterrupt"
+        assert run.pages_fetched == 1 and run.finished_at is not None
+        first_id = run.id
+    resumed = Crawler(client=FakeClient(category_html), progress=lambda m: None).crawl_category(slug, resume=True)
+    assert resumed == first_id
+    with get_session() as session:
+        assert session.get(ScrapeRun, first_id).status == "done"
+
+
+def select_runs():
+    from sqlalchemy import select
+
+    from data_dog.db import ScrapeRun
+
+    return select(ScrapeRun)
+
+
+def test_resume_takes_a_killed_run_only_once_it_is_stale(tmp_db, category_html):
+    from data_dog.db import ScrapeRun, get_session
+    from data_dog.scraper import utcnow
+
+    slug = "agrar-forst-bauen-79574"
+    with get_session() as session:
+        run = ScrapeRun(slug=slug, started_at=utcnow() - timedelta(hours=2), updated_at=utcnow())
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    crawler = Crawler(client=FakeClient(category_html), progress=lambda m: None)
+    assert crawler.find_resumable_run(slug) is None  # a fresh heartbeat: another process has it
+    with get_session() as session:
+        session.get(ScrapeRun, run_id).updated_at = utcnow() - timedelta(hours=1)
+    assert crawler.find_resumable_run(slug).id == run_id
+    assert crawler.crawl_category(slug, resume=True) == run_id
+    with get_session() as session:
+        assert session.get(ScrapeRun, run_id).status == "done"
+
+
+def test_resume_ignores_a_run_that_a_later_full_crawl_replaced(tmp_db, category_html):
+    from data_dog.db import ScrapeRun, get_session
+    from data_dog.scraper import utcnow
+
+    slug = "agrar-forst-bauen-79574"
+    with get_session() as session:
+        old = utcnow() - timedelta(days=30)
+        session.add(ScrapeRun(slug=slug, started_at=old, updated_at=old, pages_fetched=3))  # killed
+        session.add(ScrapeRun(slug=slug, started_at=old, status="failed", pages_fetched=3))
+    _, done_id = _crawl(category_html)
+    crawler = Crawler(client=FakeClient(category_html), progress=lambda m: None)
+    assert crawler.find_resumable_run(slug) is None
+    assert crawler.crawl_category(slug, resume=True) > done_id  # a new run, from page 1

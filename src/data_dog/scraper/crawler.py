@@ -62,7 +62,7 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 
 from curl_cffi.requests import RequestsError
-from sqlalchemy import and_, case, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -581,18 +581,45 @@ class Crawler:
             .order_by(ScrapeRun.started_at.desc())
         ).first()
 
+    @staticmethod
+    def _fail_run(run_id: int, e: BaseException) -> None:
+        """Mark a run failed. An error here (the database is what broke) must not hide ``e``."""
+        try:
+            with get_session() as session:
+                run = session.get(ScrapeRun, run_id)
+                run.status = "failed"
+                run.error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                run.finished_at = utcnow()
+        except Exception:
+            log.exception("could not mark run %s failed", run_id)
+
     def find_resumable_run(self, slug: str) -> ScrapeRun | None:
+        """Latest full run of ``slug`` that stopped early: ``failed``, or ``running`` without a
+        heartbeat for ``stale_run_after`` seconds (its process was killed and could not say so).
+        None when a full run completed after it: that crawl replaced it, and the rest of an old
+        run would end as ``done`` with pages it never fetched."""
+        stale_before = utcnow() - timedelta(seconds=settings.stale_run_after)
+        heartbeat = func.coalesce(ScrapeRun.updated_at, ScrapeRun.started_at)
+        full = (ScrapeRun.slug == slug, ScrapeRun.kind == "full")
         with get_session() as session:
+            last_done = session.scalar(select(func.max(ScrapeRun.id)).where(*full, ScrapeRun.status == "done"))
             return session.scalars(
                 select(ScrapeRun)
-                .where(ScrapeRun.slug == slug, ScrapeRun.status == "failed", ScrapeRun.kind == "full")
+                .where(
+                    *full,
+                    ScrapeRun.id > (last_done or 0),
+                    or_(
+                        ScrapeRun.status == "failed",
+                        and_(ScrapeRun.status == "running", heartbeat < stale_before),
+                    ),
+                )
                 .order_by(ScrapeRun.id.desc())
             ).first()
 
     def crawl_category(self, slug: str, resume: bool = False, **params: str) -> int:
         """Crawl one category (and its subtree). Returns the scrape run id.
 
-        With ``resume=True`` the latest failed run of ``slug`` is continued from the page after the
+        With ``resume=True`` the latest failed or stale run of ``slug`` is continued from the page after the
         last one it stored, keeping its original start time so listings seen earlier in that run
         are not closed as missing."""
         start_page = 1
@@ -652,12 +679,8 @@ class Crawler:
                     f"{slug}: done. pages={run.pages_fetched} seen={run.items_seen} new={run.items_new} "
                     f"changed={run.items_changed} closed={run.items_closed}"
                 )
-        except Exception as e:
-            with get_session() as session:
-                run = session.get(ScrapeRun, run_id)
-                run.status = "failed"
-                run.error = f"{type(e).__name__}: {e}"
-                run.finished_at = utcnow()
+        except BaseException as e:  # Ctrl-C too, or the row says "running" forever
+            self._fail_run(run_id, e)
             raise
         return run_id
 
@@ -750,12 +773,8 @@ class Crawler:
                     f"{slug}: refresh done. pages={run.pages_fetched} seen={run.items_seen} new={run.items_new} "
                     f"changed={run.items_changed} ended={run.items_closed}"
                 )
-        except Exception as e:
-            with get_session() as session:
-                run = session.get(ScrapeRun, run_id)
-                run.status = "failed"
-                run.error = f"{type(e).__name__}: {e}"
-                run.finished_at = utcnow()
+        except BaseException as e:  # Ctrl-C too, or the row says "running" forever
+            self._fail_run(run_id, e)
             raise
         return run_id
 
@@ -815,11 +834,7 @@ class Crawler:
                     f"{slug}: closing pass done. pages={run.pages_fetched} seen={run.items_seen} "
                     f"changed={run.items_changed} ended={run.items_closed}"
                 )
-        except Exception as e:
-            with get_session() as session:
-                run = session.get(ScrapeRun, run_id)
-                run.status = "failed"
-                run.error = f"{type(e).__name__}: {e}"
-                run.finished_at = utcnow()
+        except BaseException as e:  # Ctrl-C too, or the row says "running" forever
+            self._fail_run(run_id, e)
             raise
         return run_id
