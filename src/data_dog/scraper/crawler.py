@@ -245,11 +245,28 @@ class Crawler:
         return touched
 
     # -- listings ----------------------------------------------------------------------------
-    def _upsert_article(self, session: Session, a: Article, run: ScrapeRun, now: datetime) -> None:
-        row = session.get(Listing, a.id)
+    def _store_page(
+        self, session: Session, articles: list[Article], run: ScrapeRun, root_id: int | None, now: datetime
+    ) -> None:
+        """Upsert one result page. The stored rows of the whole page come from one query; a
+        lookup per article costs 60 round trips a page, and each one flushes the rows before it."""
+        self._register_leaf_categories(session, articles, root_id)
+        ids = {a.id for a in articles}
+        rows: dict[str, Listing] = {}
+        if ids:
+            rows = {r.id: r for r in session.scalars(select(Listing).where(Listing.id.in_(ids)))}
+        for a in articles:
+            self._upsert_article(session, a, run, now, rows)
+
+    def _upsert_article(
+        self, session: Session, a: Article, run: ScrapeRun, now: datetime, rows: dict[str, Listing]
+    ) -> None:
+        """``rows`` holds the stored listings of the page by id. A new listing is added to it, so
+        an article that a page returns twice (promoted and in place) is inserted once."""
+        row = rows.get(a.id)
         changed = False
         if row is None:
-            row = Listing(id=a.id, first_seen_at=now)
+            row = rows[a.id] = Listing(id=a.id, first_seen_at=now)
             session.add(row)
             run.items_new += 1
             changed = True
@@ -442,9 +459,12 @@ class Crawler:
         a tree edge. Promoted articles are skipped for the same reason."""
         if root_id is None:
             return
-        for cid in {a.category_id for a in articles if not a.is_promo}:
-            if cid != root_id and session.get(Category, cid) is None:
-                session.add(Category(id=cid, slug=f"unknown-{cid}", parent_id=root_id))
+        cids = {a.category_id for a in articles if not a.is_promo and a.category_id is not None} - {root_id}
+        if not cids:
+            return
+        known = set(session.scalars(select(Category.id).where(Category.id.in_(cids))))
+        for cid in cids - known:
+            session.add(Category(id=cid, slug=f"unknown-{cid}", parent_id=root_id))
 
     def _paginate(
         self, slug: str, first: SrpPage, run_id: int, start_page: int = 1, label: str = "", **params: str
@@ -460,9 +480,7 @@ class Crawler:
                 assert run is not None
                 run.pages_fetched += 1
                 run.updated_at = now
-                self._register_leaf_categories(session, page.articles, first.category_id)
-                for a in page.articles:
-                    self._upsert_article(session, a, run, now)
+                self._store_page(session, page.articles, run, first.category_id, now)
             if n % 10 == 0 or not page.articles:
                 self.progress(f"{slug_label}: page {n}/{max_pages} ({len(page.articles)} items)")
             if not page.articles or n >= max_pages:
@@ -664,9 +682,7 @@ class Crawler:
                 assert run is not None
                 run.pages_fetched += 1
                 run.updated_at = now
-                self._register_leaf_categories(session, page.articles, page.category_id)
-                for a in page.articles:
-                    self._upsert_article(session, a, run, now)
+                self._store_page(session, page.articles, run, page.category_id, now)
             self.progress(f"{slug}{label}: page {n} ({len(page.articles)} items)")
             if not page.articles or stop(page) or n >= settings.refresh_max_pages:
                 return
