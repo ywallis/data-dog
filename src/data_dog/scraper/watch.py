@@ -3,6 +3,8 @@
 Every ``every`` seconds a cheap refresh, a full crawl once per ``full_every`` seconds or daily at
 ``full_at`` (Zurich time; needed to detect listings bought now or withdrawn), and in between a
 closing pass every ``closing_every`` seconds for listings above each category's price floor.
+A rate limit with a long ``Retry-After`` ends the tick: the loop sleeps that long and then runs
+the interrupted pass again.
 
 ``data-dog watch`` runs it in the foreground. ``data-dog serve`` runs it in a thread controlled
 from the dashboard (``PUT /watch``, ``DELETE /watch``), where it shares the scrape lock with the
@@ -201,15 +203,20 @@ class Watcher:
                             self._pass(slug, "closing")
                     except WatchStopped:
                         break
-                    except RateLimitedError as e:  # ricardo named a wait: back off the whole loop
-                        penalty = max(penalty, e.retry_after)
+                    except RateLimitedError as e:
+                        # ricardo named a wait, and it counts for the address, not the category:
+                        # a request for the next category only earns a longer one. End the tick.
+                        penalty = e.retry_after
                         self._say(f"{slug}: rate limited, {e}")
+                        break
                     except Exception as e:  # keep the loop alive; the run row has the error
                         self._say(f"{slug}: FAILED {e}")
                 if self._stopping:
                     break
-                if pass_due:
+                if pass_due and not penalty:
                     last_pass = started
+                elif pass_due:  # the categories after the rate limit still wait for their pass
+                    self._pass_now = True
                 sleep = max(penalty, self._tick() - (time.monotonic() - started), 0.0)
                 if penalty:
                     self.rate_limited_until = utcnow() + timedelta(seconds=penalty)

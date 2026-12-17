@@ -59,16 +59,30 @@ def test_first_tick_crawls_unknown_categories_then_closing_passes(tmp_db):
     assert w.activity == "stopped"
 
 
-def test_a_failing_category_does_not_stop_the_others_and_a_rate_limit_backs_off(tmp_db):
-    crawler = FakeCrawler(
-        fail={"a-1": RuntimeError("boom"), "b-2": RateLimitedError("https://www.ricardo.ch/de/c/b-2/", 429, 900)}
-    )
-    w = Watcher(WatchConfig(slugs=["a-1", "b-2", "c-3"], closing_every=0), crawler=crawler)
+def test_a_failing_category_does_not_stop_the_others(tmp_db):
+    crawler = FakeCrawler(fail={"a-1": RuntimeError("boom")})
+    w = Watcher(WatchConfig(slugs=["a-1", "b-2"], closing_every=0), crawler=crawler)
     run_ticks(w, 1)
-    assert [s for _, s in crawler.calls[:3]] == ["a-1", "b-2", "c-3"]
-    assert w.last["a-1"].error == "RuntimeError: boom"
-    assert w.rate_limited_until is not None
-    assert any("rate limited" in m for _, m in w.log)
+    assert [s for _, s in crawler.calls[:2]] == ["a-1", "b-2"]
+    assert w.last["a-1"].error == "RuntimeError: boom" and w.last["b-2"].error is None
+
+
+def test_a_rate_limit_ends_the_tick_and_the_pass_runs_again_after_the_wait(tmp_db):
+    crawler = FakeCrawler(fail={"b-2": RateLimitedError("https://www.ricardo.ch/de/c/b-2/", 429, 900)})
+    w = Watcher(WatchConfig(slugs=["a-1", "b-2", "c-3"], every=3600, closing_every=600), crawler=crawler)
+    t = threading.Thread(target=w.run, daemon=True)
+    t.start()
+    wait_for(lambda: w.activity == "sleeping")
+    # c-3 was not asked for: ricardo had just named a wait
+    assert [s for _, s in crawler.calls] == ["a-1", "b-2"]
+    assert w.rate_limited_until is not None and any("sleeping 900s" in m for _, m in w.log)
+    crawler.fail.clear()  # the wait is over
+    w._wake.set()
+    wait_for(lambda: "c-3" in w.last)
+    w.stop()
+    t.join(5)
+    # the same pass again, not closing passes until the next hour
+    assert crawler.calls[2:5] == [("full", "a-1"), ("full", "b-2"), ("full", "c-3")]
 
 
 def test_stop_aborts_a_pass_at_its_next_progress_message(tmp_db):
