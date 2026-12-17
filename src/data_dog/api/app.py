@@ -612,7 +612,7 @@ def create_app() -> FastAPI:
         status: Literal["active", "ended", "gone", "closed", "any"] = Query(
             "active", description="closed = ended or gone"
         ),
-        outcome: Literal["sold", "unsold", "withdrawn"] | None = Query(
+        outcome: Literal["sold", "unsold", "withdrawn", "banned"] | None = Query(
             None, description="only closed listings with this outcome"
         ),
         outcome_source: Literal["inferred", "verified"] | None = Query(

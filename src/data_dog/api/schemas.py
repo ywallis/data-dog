@@ -43,10 +43,10 @@ class ListingOut(BaseModel):
     # consecutive complete crawls that did not see this listing (0 = seen in the latest one)
     missed_runs: int
     # set once the listing is ended or gone, derived from the last observation before it closed:
-    # sold (final_price = last bid seen, or the buy-now price), unsold, withdrawn. Listings
+    # sold (final_price = last bid seen, or the buy-now price), unsold, withdrawn, banned. Listings
     # observed in a closing pass (priced >= DATADOG_OUTCOME_PRICE_FLOOR) were seen minutes before
     # the end; cheaper ones may miss late bids.
-    outcome: Literal["sold", "unsold", "withdrawn"] | None
+    outcome: Literal["sold", "unsold", "withdrawn", "banned"] | None
     final_price: float | None
     outcome_at: datetime | None
     # inferred: derived from the last search observation (a vanished buy-now listing may have been
@@ -60,7 +60,7 @@ class ListingDetailOut(ListingOut):
     description_html: str | None
     images: list[dict] | None
     attributes: list[dict] | None
-    # offer state from the latest article-page fetch: PUBLISHED, CLOSED or DELETED, and the
+    # offer state from the latest article-page fetch: PUBLISHED, CLOSED, DELETED or BANISHED, and the
     # units offered and still for sale (initial - remaining were sold)
     article_status: str | None
     initial_quantity: int | None
@@ -187,7 +187,7 @@ class EnrichmentOut(BaseModel):
     # buy-now option vanished early, to learn whether it sold)
     reason: Literal["manual", "verify"] | None
     # the listing's outcome and where it comes from, so a verification's result shows here
-    outcome: Literal["sold", "unsold", "withdrawn"] | None
+    outcome: Literal["sold", "unsold", "withdrawn", "banned"] | None
     outcome_source: Literal["inferred", "verified"] | None
     # last change of state or error
     updated_at: datetime | None

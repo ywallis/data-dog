@@ -47,9 +47,9 @@ article page tells which. A full crawl that flags such a listing ``gone`` and fi
 ``verify_price_floor`` or more queues an enrichment with reason ``verify``; the API's sweep runs
 them one at a time, spaced by ``verify_interval``. ``store_article_detail`` then replaces the
 inferred outcome with the page's (``outcome_source`` ``verified``): ``DELETED`` is ``withdrawn``,
-``CLOSED`` with units sold is ``sold`` and with none is ``withdrawn`` (gone) or ``unsold``
-(ended), and ``outcome_at`` becomes the moment the offer closed. The same applies to any closed
-listing enriched by hand, ended auctions included.
+``BANISHED`` is ``banned``, ``CLOSED`` with units sold is ``sold`` and with none is
+``withdrawn`` (gone) or ``unsold`` (ended), and ``outcome_at`` becomes the moment the offer
+closed. The same applies to any closed listing enriched by hand, ended auctions included.
 """
 
 from __future__ import annotations
@@ -135,6 +135,8 @@ def apply_verified_outcome(row: Listing, status: str | None, sold_quantity: int 
         return False
     if status == "DELETED":
         outcome, price = "withdrawn", None
+    elif status == "BANISHED":
+        outcome, price = "banned", None
     elif status == "CLOSED" and sold_quantity is not None:
         if sold_quantity == 0:
             outcome, price = ("withdrawn" if row.status == "gone" else "unsold"), None
@@ -157,7 +159,7 @@ def reapply_stored_offer_states(session: Session) -> int:
     request is made. Returns the number of outcomes set."""
     rows = session.scalars(select(Listing).where(
         Listing.status.in_(("ended", "gone")),
-        Listing.article_status.in_(("CLOSED", "DELETED")),
+        Listing.article_status.in_(("CLOSED", "DELETED", "BANISHED")),
         or_(Listing.outcome_source.is_(None), Listing.outcome_source != "verified"),
     )).all()
     done = 0

@@ -95,6 +95,7 @@ class Listing(Base):
     #              with a buy-now option that vanished before its end date (final_price = buy-now)
     #   unsold     reached its end date without a bid / without being bought
     #   withdrawn  auction without buy-now option that vanished before its end date
+    #   banned     ricardo removed the listing for breaching its terms of service
     # outcome_at is the end date for ended listings; for gone ones it is the last time the listing
     # was seen, i.e. a lower bound for when it left.
     outcome: Mapped[str | None] = mapped_column(String, index=True)
@@ -102,7 +103,7 @@ class Listing(Base):
     outcome_at: Mapped[datetime | None] = mapped_column(DateTime)
     # inferred: derived from the last search observation; verified: read from the article page
     outcome_source: Mapped[str | None] = mapped_column(String, index=True)
-    # offer state from the latest article-page fetch: PUBLISHED, CLOSED or DELETED, and the units
+    # offer state from the latest article-page fetch: PUBLISHED, CLOSED, DELETED or BANISHED, and the units
     # offered and still for sale (initial - remaining units were sold)
     article_status: Mapped[str | None] = mapped_column(String)
     initial_quantity: Mapped[int | None] = mapped_column(Integer)

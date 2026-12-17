@@ -24,7 +24,7 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /listings` | filter by `category_id` (subtree by default), `type=auction\|buy_now`, `min_price`, `max_price`, `q`, `condition`, `seller_id`, `ending_before`, `started_after` (new on ricardo since), `first_seen_after` (new to the database since), `seen_after`, `status` (`closed` = ended or gone), `outcome=sold\|unsold\|withdrawn`, `outcome_source=inferred\|verified`; sort by price / ending soon / newest / most bids / final price; paginated |
+| `GET /listings` | filter by `category_id` (subtree by default), `type=auction\|buy_now`, `min_price`, `max_price`, `q`, `condition`, `seller_id`, `ending_before`, `started_after` (new on ricardo since), `first_seen_after` (new to the database since), `seen_after`, `status` (`closed` = ended or gone), `outcome=sold\|unsold\|withdrawn\|banned`, `outcome_source=inferred\|verified`; sort by price / ending soon / newest / most bids / final price; paginated |
 | `GET /listings/{id}` | one listing, plus `description_html`, `images`, `attributes` and the offer state (`article_status`, `initial_quantity`, `remaining_quantity`) once enriched (null before), and the `enrich_reason` / `enrich_state` / `enriched_at` / `enrich_error` / `enrich_retry_at` lifecycle |
 | `GET /listings/{id}/history` | price observations over time |
 | `GET /categories` | search categories (`q`, `parent_id`, `scraped_only`) |
@@ -188,6 +188,7 @@ A fetched article page replaces the inferred outcome of every `ended` or `gone` 
 verification or from an enrichment by hand, and sets `outcome_source=verified`:
 
 * `DELETED` gives `withdrawn` and no final price.
+* `BANISHED` gives `banned` and no final price. Ricardo removed the listing for breaching its terms of service.
 * `CLOSED` with at least one unit sold gives `sold`. An ended auction keeps the last bid seen as
   its final price, or none when the crawler saw no bid. Every other sale gets the buy-now price.
 * `CLOSED` with no unit sold gives `withdrawn` for a `gone` listing and `unsold` for an `ended` one.
@@ -256,7 +257,7 @@ into an empty Postgres database once.
   but missed by `DATADOG_GONE_AFTER_MISSES` (2) consecutive complete crawls, i.e. bought now or
   withdrawn. `active` with `missed_runs=1` means "not seen in the latest crawl, probably a
   pagination miss". A listing seen again always returns to `active`. `outcome` (`sold`, `unsold`,
-  `withdrawn`), `final_price` and `outcome_at` are derived when the listing closes, see above.
+  `withdrawn`, `banned`), `final_price` and `outcome_at` are derived when the listing closes, see above.
   `outcome_source` says `inferred` (from the last observation) or `verified` (from the article
   page). `article_status`, `initial_quantity` and `remaining_quantity` hold the offer state of the
   latest article-page fetch, and `enrich_reason` says why the page was fetched.

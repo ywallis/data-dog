@@ -101,6 +101,26 @@ def test_deleted_page_turns_an_inferred_sale_into_a_withdrawal(tmp_db, sold_arti
     assert row.outcome_at == datetime(2026, 12, 14, 12, 9)
 
 
+def test_banished_page_turns_an_inferred_gone_sale_into_a_ban(tmp_db, deleted_article_html):
+    from data_dog.ricardo import parse_article_html
+
+    detail = parse_article_html(deleted_article_html).model_copy(update={"status": "BANISHED"})
+    _closed_row(detail.id)
+    row = _store(detail)
+    assert (row.outcome, row.final_price, row.outcome_source) == ("banned", None, "verified")
+    assert row.outcome_at == datetime(2026, 12, 14, 12, 9)
+
+
+def test_banished_page_turns_an_inferred_ended_sale_into_a_ban(tmp_db, deleted_article_html):
+    from data_dog.ricardo import parse_article_html
+
+    detail = parse_article_html(deleted_article_html).model_copy(update={"status": "BANISHED"})
+    _closed_row(detail.id, status="ended", has_auction=True, bids=3, outcome="sold", final_price=900.0)
+    row = _store(detail)
+    assert (row.outcome, row.final_price, row.outcome_source) == ("banned", None, "verified")
+    assert row.outcome_at == datetime(2026, 12, 14, 12, 9)
+
+
 def test_closed_without_sale(tmp_db, sold_article_html):
     from data_dog.ricardo import parse_article_html
 
@@ -183,6 +203,36 @@ def test_stored_offer_states_are_reapplied_without_a_request(tmp_db):
     }
     with get_session() as s:
         assert reapply_stored_offer_states(s) == 0  # nothing left to do
+
+
+def test_stored_banished_offer_state_is_reapplied_without_a_request(tmp_db):
+    from data_dog.db import Listing, get_session
+    from data_dog.scraper.crawler import reapply_stored_offer_states
+
+    _closed_row("banned")
+    with get_session() as s:
+        r = s.get(Listing, "banned")
+        r.article_status, r.initial_quantity, r.remaining_quantity = "BANISHED", 1, 1
+    with get_session() as s:
+        assert reapply_stored_offer_states(s) == 1
+    with get_session() as s:
+        r = s.get(Listing, "banned")
+        assert (r.outcome, r.final_price, r.outcome_source) == ("banned", None, "verified")
+
+
+def test_api_filters_by_banned_outcome(tmp_db, deleted_article_html):
+    from data_dog.api.app import create_app
+    from data_dog.ricardo import parse_article_html
+
+    detail = parse_article_html(deleted_article_html).model_copy(update={"status": "BANISHED"})
+    _closed_row(detail.id)
+    _store(detail)
+    api = TestClient(create_app())
+    resp = api.get("/listings", params={"status": "closed", "outcome": "banned"})
+    assert resp.status_code == 200
+    assert [(i["id"], i["outcome"], i["final_price"]) for i in resp.json()["items"]] == [
+        (detail.id, "banned", None)
+    ]
 
 
 def test_still_published_page_leaves_the_inferred_outcome(tmp_db, sold_article_html):

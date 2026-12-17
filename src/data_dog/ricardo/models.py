@@ -85,8 +85,9 @@ class ArticleDetail(BaseModel):
 
     The offer state tells how a listing closed, which the search results cannot: ``status`` is
     ``PUBLISHED`` while it runs, ``CLOSED`` once it ended or sold out, ``DELETED`` when the seller
-    withdrew it. ``initial_quantity - remaining_quantity`` units were sold, and ``closed_at``
-    (the offer's end date) moves to the moment the listing closed early."""
+    withdrew it, ``BANISHED`` when ricardo removed it for breaching its terms of service.
+    ``initial_quantity - remaining_quantity`` units were sold, and ``closed_at`` (the offer's end
+    date) moves to the moment the listing closed early."""
 
     model_config = ConfigDict(extra="ignore")
 
