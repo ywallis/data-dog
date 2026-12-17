@@ -755,8 +755,8 @@ def test_resume_enrichments_recovers_a_queued_row(tmp_db, article_html, monkeypa
 
 
 def test_subtree_ids_follows_children_and_handles_a_parent_cycle(tmp_db):
-    from data_dog.api.app import _subtree_ids
     from data_dog.db import Category, get_session
+    from data_dog.db.models import subtree_ids
 
     with get_session() as s:
         # insert first, then link, because SQLite enforces the parent_id foreign key per row
@@ -770,6 +770,6 @@ def test_subtree_ids_follows_children_and_handles_a_parent_cycle(tmp_db):
         s.get(Category, 5).parent_id = 6
         s.get(Category, 6).parent_id = 5
         s.flush()
-        assert _subtree_ids(s, 1) == {1, 2, 3, 4}
-        assert _subtree_ids(s, 5) == {5, 6}
-        assert _subtree_ids(s, 999) == {999}
+        assert subtree_ids(s, 1) == {1, 2, 3, 4}
+        assert subtree_ids(s, 5) == {5, 6}
+        assert subtree_ids(s, 999) == {999}
