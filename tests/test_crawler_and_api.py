@@ -754,6 +754,34 @@ def test_resume_enrichments_recovers_a_queued_row(tmp_db, article_html, monkeypa
         assert row.enrich_state == "done" and row.enriched_at is not None and row.description_html
 
 
+def test_q_search_treats_like_wildcards_literally(tmp_db):
+    from data_dog.api import create_app
+    from data_dog.db import Category, Listing, get_session
+    from data_dog.scraper.crawler import utcnow
+
+    now = utcnow()
+    with get_session() as s:
+        s.add_all([
+            Category(id=1, name="100% original", slug="percent-cat"),
+            Category(id=2, name="plain", slug="under_score-cat"),
+            Category(id=3, name="plain", slug="ordinary"),
+            Listing(id="pct", title="100% cotton", category_id=1, first_seen_at=now, last_seen_at=now),
+            Listing(id="und", title="under_score", category_id=1, first_seen_at=now, last_seen_at=now),
+            Listing(id="plain", title="ordinary title", category_id=1, first_seen_at=now, last_seen_at=now),
+        ])
+
+    api = TestClient(create_app())
+    r = api.get("/listings", params={"q": "%", "status": "any"}).json()
+    assert [i["title"] for i in r["items"]] == ["100% cotton"]
+    r = api.get("/listings", params={"q": "_", "status": "any"}).json()
+    assert [i["title"] for i in r["items"]] == ["under_score"]
+
+    r = api.get("/categories", params={"q": "%"}).json()
+    assert [c["id"] for c in r] == [1]
+    r = api.get("/categories", params={"q": "_"}).json()
+    assert [c["id"] for c in r] == [2]
+
+
 def test_subtree_ids_follows_children_and_handles_a_parent_cycle(tmp_db):
     from data_dog.api.app import _subtree_ids
     from data_dog.db import Category, get_session

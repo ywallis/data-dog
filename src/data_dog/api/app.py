@@ -504,7 +504,10 @@ def create_app() -> FastAPI:
         with get_session() as s:
             stmt = select(Category)
             if q:
-                stmt = stmt.where((Category.name.ilike(f"%{q}%")) | (Category.slug.ilike(f"%{q}%")))
+                # autoescape makes % and _ in q literal instead of LIKE wildcards
+                stmt = stmt.where(
+                    Category.name.icontains(q, autoescape=True) | Category.slug.icontains(q, autoescape=True)
+                )
             if parent_id is not None:
                 stmt = stmt.where(Category.parent_id.is_(None) if parent_id == 0 else Category.parent_id == parent_id)
             if scraped_only:
@@ -674,7 +677,8 @@ def create_app() -> FastAPI:
             if max_price is not None:
                 stmt = stmt.where(price_col <= max_price)
             if q:
-                stmt = stmt.where(Listing.title.ilike(f"%{q}%"))
+                # autoescape makes % and _ in q literal instead of LIKE wildcards
+                stmt = stmt.where(Listing.title.icontains(q, autoescape=True))
             if condition:
                 stmt = stmt.where(Listing.condition == condition)
             if seller_id:
