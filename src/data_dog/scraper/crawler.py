@@ -603,6 +603,9 @@ class Crawler:
             select(ScrapeRun)
             .where(ScrapeRun.category_id == category_id, ScrapeRun.status == "done")
             .order_by(ScrapeRun.started_at.desc())
+            # first() alone only reads one row of the result; the driver has fetched them all by
+            # then, and closing passes add about 150 done runs a day to every watched category
+            .limit(1)
         ).first()
 
     @staticmethod
@@ -651,6 +654,7 @@ class Crawler:
                     ),
                 )
                 .order_by(ScrapeRun.id.desc())
+                .limit(1)
             ).first()
 
     def crawl_category(

@@ -144,6 +144,7 @@ class Watcher:
                 select(ScrapeRun.started_at)
                 .where(ScrapeRun.category_id == cat.id, ScrapeRun.status == "done", ScrapeRun.kind == "full")
                 .order_by(ScrapeRun.started_at.desc())
+                .limit(1)  # without it the driver fetches every full run of the category
             ).first()
         if cfg.full_at is not None:
             return last is None or last < last_full_slot(cfg.full_at, utcnow())
