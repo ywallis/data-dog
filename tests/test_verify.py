@@ -23,11 +23,17 @@ def test_crawl_queues_verification_only_for_expensive_vanished_buy_now(tmp_db, c
     client, _ = _crawl(category_html)
     arts = [a for a in client.page.articles if not a.is_promo]
     future = datetime.now(UTC) + timedelta(days=30)
-    dear = arts[0].model_copy(update={"has_auction": False, "has_buy_now": True, "buy_now_price": 1500.0, "end_date": future})
-    cheap = arts[1].model_copy(update={"has_auction": False, "has_buy_now": True, "buy_now_price": 300.0, "end_date": future})
-    pulled = arts[2].model_copy(update={"has_auction": True, "has_buy_now": False, "bid_price": 2000.0, "end_date": future})
+    dear = arts[0].model_copy(
+        update={"has_auction": False, "has_buy_now": True, "buy_now_price": 1500.0, "end_date": future}
+    )
+    cheap = arts[1].model_copy(
+        update={"has_auction": False, "has_buy_now": True, "buy_now_price": 300.0, "end_date": future}
+    )
+    pulled = arts[2].model_copy(
+        update={"has_auction": True, "has_buy_now": False, "bid_price": 2000.0, "end_date": future}
+    )
     rest = [a for a in client.page.articles if a.id not in {dear.id, cheap.id, pulled.id}]
-    client.page = client.page.model_copy(update={"articles": [dear, cheap, pulled] + rest})
+    client.page = client.page.model_copy(update={"articles": [dear, cheap, pulled, *rest]})
     _crawl_again(client)
     client.page = client.page.model_copy(update={"articles": rest})
     _crawl_again(client)
@@ -41,7 +47,7 @@ def test_crawl_queues_verification_only_for_expensive_vanished_buy_now(tmp_db, c
         assert c.status == "gone" and c.enrich_state is None  # below verify_price_floor
         assert p.outcome == "withdrawn" and p.enrich_state is None  # no buy-now option: nothing to ask
     # it comes back (a crawl had missed it twice): the verification is dropped with the outcome
-    client.page = client.page.model_copy(update={"articles": [dear] + rest})
+    client.page = client.page.model_copy(update={"articles": [dear, *rest]})
     _crawl_again(client)
     with get_session() as s:
         d = s.get(Listing, dear.id)
@@ -163,7 +169,11 @@ def test_stored_offer_states_are_reapplied_without_a_request(tmp_db):
     with get_session() as s:
         assert reapply_stored_offer_states(s) == 3
     with get_session() as s:
-        got = {lid: (r.outcome, r.final_price, r.outcome_source) for lid in [*offers, "never-fetched"] if (r := s.get(Listing, lid))}
+        got = {
+            lid: (r.outcome, r.final_price, r.outcome_source)
+            for lid in [*offers, "never-fetched"]
+            if (r := s.get(Listing, lid))
+        }
     assert got == {
         "auction-sold": ("sold", 410.0, "verified"),
         "hybrid-unsold": ("unsold", None, "verified"),
@@ -266,9 +276,16 @@ def test_api_exposes_verification(tmp_db, sold_article_html, deleted_article_htm
     got = api.get("/listings", params={"status": "closed", "outcome_source": "verified"}).json()
     assert {(i["id"], i["outcome"]) for i in got["items"]} == {("1337096716", "sold"), ("1338208844", "withdrawn")}
     one = api.get("/listings/1337096716").json()
-    assert (one["outcome_source"], one["article_status"], one["initial_quantity"], one["remaining_quantity"]) == ("verified", "CLOSED", 1, 0)
+    assert (
+        one["outcome_source"],
+        one["article_status"],
+        one["initial_quantity"],
+        one["remaining_quantity"],
+    ) == ("verified", "CLOSED", 1, 0)
     assert one["enrich_reason"] == "verify"
     queue = api.get("/enrich", params={"reason": "verify"}).json()
     assert {i["id"]: (i["state"], i["outcome_source"]) for i in queue["items"]} == {
-        "1337096716": ("done", "verified"), "1338208844": ("done", "verified"), "still-inferred": ("queued", "inferred"),
+        "1337096716": ("done", "verified"),
+        "1338208844": ("done", "verified"),
+        "still-inferred": ("queued", "inferred"),
     }

@@ -26,7 +26,11 @@ def api(tmp_db):
             Category(id=3, slug="herren-3", parent_id=2), Category(id=9, slug="schmuck-9"),
         ])
         for lid, source in (("a", 9), ("b", None)):
-            s.add(Listing(id=lid, title=lid, category_id=3, source_category_id=source, first_seen_at=now, last_seen_at=now))
+            s.add(
+                Listing(
+                    id=lid, title=lid, category_id=3, source_category_id=source, first_seen_at=now, last_seen_at=now
+                )
+            )
     return TestClient(create_app())
 
 
@@ -146,7 +150,11 @@ def test_migration_adds_detail_schema_to_an_existing_database(tmp_path):
     path = tmp_path / "old.db"
     old = create_engine(f"sqlite:///{path}")
     with old.begin() as c:  # categories as it was before detail_schema
-        c.execute(text("CREATE TABLE categories (id INTEGER PRIMARY KEY, name VARCHAR, slug VARCHAR, parent_id INTEGER)"))
+        c.execute(
+            text(
+                "CREATE TABLE categories (id INTEGER PRIMARY KEY, name VARCHAR, slug VARCHAR, parent_id INTEGER)"
+            )
+        )
     old.dispose()
     dbs.reset_engine()
     try:

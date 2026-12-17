@@ -65,7 +65,10 @@ def test_truncated_next_data_raises_parse_error():
     # a blob captured mid-load: a valid prefix cut off inside a string (the live error on
     # 2026-10-13: "Unterminated string" at char 54747). It must surface as ParseError, not a
     # raw json.JSONDecodeError, so callers record a clean failure.
-    html = '<script id="__NEXT_DATA__" type="application/json">{"props":{"article":{"id":1,"description":{"html":"cut</script>'
+    html = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        '{"props":{"article":{"id":1,"description":{"html":"cut</script>'
+    )
     with pytest.raises(ParseError):
         extract_next_data(html)
 

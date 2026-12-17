@@ -21,7 +21,11 @@ dependencies = [
 data-dog = "data_dog.cli:app"
 
 [dependency-groups]
-dev = ["pytest>=8", "httpx>=0.27"]
+dev = [
+    "pytest>=8",
+    "httpx>=0.27",
+    "ruff>=0.17.7",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -32,3 +36,19 @@ packages = ["src/data_dog"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "RUF"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Query",
+    "fastapi.Body",
+    "fastapi.Path",
+    "typer.Argument",
+    "typer.Option",
+]

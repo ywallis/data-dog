@@ -60,7 +60,9 @@ def test_first_tick_crawls_unknown_categories_then_closing_passes(tmp_db):
 
 
 def test_a_failing_category_does_not_stop_the_others_and_a_rate_limit_backs_off(tmp_db):
-    crawler = FakeCrawler(fail={"a-1": RuntimeError("boom"), "b-2": RateLimitedError("https://www.ricardo.ch/de/c/b-2/", 429, 900)})
+    crawler = FakeCrawler(
+        fail={"a-1": RuntimeError("boom"), "b-2": RateLimitedError("https://www.ricardo.ch/de/c/b-2/", 429, 900)}
+    )
     w = Watcher(WatchConfig(slugs=["a-1", "b-2", "c-3"], closing_every=0), crawler=crawler)
     run_ticks(w, 1)
     assert [s for _, s in crawler.calls[:3]] == ["a-1", "b-2", "c-3"]
@@ -111,7 +113,7 @@ def wait_for(cond, timeout=5.0):
 
 
 def test_watch_is_started_monitored_and_stopped_through_the_api(tmp_db, monkeypatch):
-    app_module, crawler, app = _api(monkeypatch)
+    app_module, _crawler, app = _api(monkeypatch)
     api = TestClient(app)
     assert api.get("/watch").json()["config"] is None
 

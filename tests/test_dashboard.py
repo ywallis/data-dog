@@ -27,13 +27,19 @@ def test_requests_are_logged_per_route_except_the_dashboards_own(tmp_db):
     ]
     assert rows[0]["path"] == "/listings/nope" and rows[1]["query"] == "q=traktor"
     assert rows[1]["client"] == "testclient" and rows[1]["duration_ms"] >= 0
-    assert [r["route"] for r in api.get("/requests", params={"min_status": 400}, headers=DASHBOARD).json()] == ["/listings/{listing_id}"]
+    assert [
+        r["route"] for r in api.get("/requests", params={"min_status": 400}, headers=DASHBOARD).json()
+    ] == ["/listings/{listing_id}"]
 
     stats = api.get("/requests/stats", params={"hours": 1}, headers=DASHBOARD).json()
     assert stats["total"] == 3 and stats["client_errors"] == 1 and stats["server_errors"] == 0
     assert stats["bucket_seconds"] == 300 and len(stats["buckets"]) in (12, 13)  # 1 h of 5 min columns
     assert sum(b["ok"] + b["client_error"] for b in stats["buckets"]) == 3
-    assert {(r["route"], r["count"]) for r in stats["routes"]} == {("/health", 1), ("/listings", 1), ("/listings/{listing_id}", 1)}
+    assert {(r["route"], r["count"]) for r in stats["routes"]} == {
+        ("/health", 1),
+        ("/listings", 1),
+        ("/listings/{listing_id}", 1),
+    }
     assert stats["clients"][0]["count"] == 3
 
 
@@ -46,7 +52,16 @@ def test_request_log_drops_old_rows_and_can_be_turned_off(tmp_db, monkeypatch):
 
     app_module = importlib.import_module("data_dog.api.app")
     with get_session() as s:
-        s.add(ApiRequest(at=utcnow() - timedelta(days=40), method="GET", route="/health", path="/health", status_code=200, duration_ms=1.0))
+        s.add(
+            ApiRequest(
+                at=utcnow() - timedelta(days=40),
+                method="GET",
+                route="/health",
+                path="/health",
+                status_code=200,
+                duration_ms=1.0,
+            )
+        )
     app_module._prune_requests()
     with get_session() as s:
         assert s.query(ApiRequest).count() == 0
@@ -62,10 +77,16 @@ def test_running_run_without_recent_pages_is_stale(tmp_db, category_html):
     from data_dog.db import ScrapeRun, get_session
 
     # a crawl sets the heartbeat on every page it stores
-    run_id = Crawler(client=FakeClient(category_html), progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
+    run_id = Crawler(client=FakeClient(category_html), progress=lambda m: None).crawl_category(
+        "agrar-forst-bauen-79574"
+    )
     with get_session() as s:
         assert s.get(ScrapeRun, run_id).updated_at is not None
-        s.add(ScrapeRun(slug="dead", started_at=utcnow() - timedelta(hours=3), updated_at=utcnow() - timedelta(hours=2)))
+        s.add(
+            ScrapeRun(
+                slug="dead", started_at=utcnow() - timedelta(hours=3), updated_at=utcnow() - timedelta(hours=2)
+            )
+        )
         s.add(ScrapeRun(slug="no-page-yet", started_at=utcnow() - timedelta(hours=1)))
         s.add(ScrapeRun(slug="alive", started_at=utcnow() - timedelta(hours=1), updated_at=utcnow()))
 
@@ -94,7 +115,10 @@ def test_scrape_queue_tracks_jobs_triggered_through_the_api(tmp_db, monkeypatch)
     api.post("/scrape/b-2", params={"mode": "closing"})
 
     jobs = api.get("/scrape/queue").json()  # background tasks ran right after each response
-    assert [(j["slug"], j["mode"], j["state"]) for j in jobs] == [("b-2", "closing", "failed"), ("a-1", "refresh", "done")]
+    assert [(j["slug"], j["mode"], j["state"]) for j in jobs] == [
+        ("b-2", "closing", "failed"),
+        ("a-1", "refresh", "done"),
+    ]
     assert jobs[0]["error"] == "RuntimeError: ricardo said no"
     assert jobs[1]["id"] == first["job_id"] and jobs[1]["finished_at"] is not None
 
@@ -118,7 +142,12 @@ def test_enrich_list_shows_requested_listings_newest_first_with_counts(tmp_db, m
     app_module = importlib.import_module("data_dog.api.app")
     now = utcnow()
     with get_session() as s:
-        for i, (state, age, retry) in enumerate([("done", 30, None), ("failed", 10, None), ("queued", 1, now + timedelta(minutes=5))]):
+        rows = [
+            ("done", 30, None),
+            ("failed", 10, None),
+            ("queued", 1, now + timedelta(minutes=5)),
+        ]
+        for i, (state, age, retry) in enumerate(rows):
             s.add(Listing(id=str(100 + i), title=f"t{i}", category_id=1, first_seen_at=now, last_seen_at=now,
                           enrich_state=state, enrich_updated_at=now - timedelta(minutes=age), enrich_retry_at=retry))
         s.add(Listing(id="200", title="never asked", category_id=1, first_seen_at=now, last_seen_at=now))
@@ -127,7 +156,11 @@ def test_enrich_list_shows_requested_listings_newest_first_with_counts(tmp_db, m
     api = TestClient(create_app())
     page = api.get("/enrich").json()
     assert page["counts"] == {"queued": 1, "done": 1, "failed": 1}
-    assert [(e["id"], e["state"], e["active"]) for e in page["items"]] == [("102", "queued", True), ("101", "failed", False), ("100", "done", False)]
+    assert [(e["id"], e["state"], e["active"]) for e in page["items"]] == [
+        ("102", "queued", True),
+        ("101", "failed", False),
+        ("100", "done", False),
+    ]
     assert page["items"][0]["retry_at"] and page["items"][0]["url"].startswith("https://www.ricardo.ch/")
 
     failed = api.get("/enrich", params={"state": "failed"}).json()
