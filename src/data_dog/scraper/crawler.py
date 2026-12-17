@@ -511,6 +511,11 @@ class Crawler:
         offer = f", {extra['offer_type']}" if "offer_type" in extra else ""
         label = f" [{params['range_filters.price.min']}-{params['range_filters.price.max']} CHF{offer}]"
         if total == 0:
+            # an empty slice stores no page, but the request shows that the run is alive
+            with get_session() as session:
+                session.execute(
+                    update(ScrapeRun).where(ScrapeRun.id.in_([run_id, *self._waiting_runs])).values(updated_at=utcnow())
+                )
             return
         if total <= settings.max_items_per_query or depth > 40:
             if total > settings.max_items_per_query:
@@ -636,6 +641,7 @@ class Crawler:
             with get_session() as session:
                 run = session.get(ScrapeRun, run_id)
                 run.status, run.error, run.finished_at = "running", None, None
+                run.updated_at = utcnow()  # alive again: not stale, so no second resume takes it
             self.progress(f"{slug}: resuming run {run_id} at page {start_page}")
         if run_id is None:
             with get_session() as session:
