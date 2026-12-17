@@ -15,6 +15,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Literal
 
@@ -325,6 +326,12 @@ def _should_log(request: Request) -> bool:
         and not request.url.path.startswith(_UNLOGGED_PREFIXES)
         and request.headers.get(DASHBOARD_HEADER) != "dashboard"
     )
+
+
+@cache
+def _dashboard_html() -> str:
+    """Read the dashboard page once, on first request, so startup stays cheap."""
+    return (Path(__file__).parent / "dashboard.html").read_text(encoding="utf-8")
 
 
 def _prune_requests() -> None:
@@ -982,7 +989,7 @@ def create_app() -> FastAPI:
 
     @app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
     def dashboard():
-        return HTMLResponse((Path(__file__).parent / "dashboard.html").read_text(encoding="utf-8"))
+        return HTMLResponse(_dashboard_html())
 
     return app
 
