@@ -570,22 +570,26 @@ class Crawler:
             with get_session() as session:
                 run = session.get(ScrapeRun, run_id)
                 run.status = "failed"
-                run.error = f"{type(e).__name__}: {e}".rstrip(": ")
+                run.error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                 run.finished_at = utcnow()
         except Exception:
             log.exception("could not mark run %s failed", run_id)
 
     def find_resumable_run(self, slug: str) -> ScrapeRun | None:
         """Latest full run of ``slug`` that stopped early: ``failed``, or ``running`` without a
-        heartbeat for ``stale_run_after`` seconds (its process was killed and could not say so)."""
+        heartbeat for ``stale_run_after`` seconds (its process was killed and could not say so).
+        None when a full run completed after it: that crawl replaced it, and the rest of an old
+        run would end as ``done`` with pages it never fetched."""
         stale_before = utcnow() - timedelta(seconds=settings.stale_run_after)
         heartbeat = func.coalesce(ScrapeRun.updated_at, ScrapeRun.started_at)
+        full = (ScrapeRun.slug == slug, ScrapeRun.kind == "full")
         with get_session() as session:
+            last_done = session.scalar(select(func.max(ScrapeRun.id)).where(*full, ScrapeRun.status == "done"))
             return session.scalars(
                 select(ScrapeRun)
                 .where(
-                    ScrapeRun.slug == slug,
-                    ScrapeRun.kind == "full",
+                    *full,
+                    ScrapeRun.id > (last_done or 0),
                     or_(
                         ScrapeRun.status == "failed",
                         and_(ScrapeRun.status == "running", heartbeat < stale_before),

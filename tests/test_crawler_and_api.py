@@ -859,3 +859,18 @@ def test_resume_takes_a_killed_run_only_once_it_is_stale(tmp_db, category_html):
     assert crawler.crawl_category(slug, resume=True) == run_id
     with get_session() as session:
         assert session.get(ScrapeRun, run_id).status == "done"
+
+
+def test_resume_ignores_a_run_that_a_later_full_crawl_replaced(tmp_db, category_html):
+    from data_dog.db import ScrapeRun, get_session
+    from data_dog.scraper import utcnow
+
+    slug = "agrar-forst-bauen-79574"
+    with get_session() as session:
+        old = utcnow() - timedelta(days=30)
+        session.add(ScrapeRun(slug=slug, started_at=old, updated_at=old, pages_fetched=3))  # killed
+        session.add(ScrapeRun(slug=slug, started_at=old, status="failed", pages_fetched=3))
+    _, done_id = _crawl(category_html)
+    crawler = Crawler(client=FakeClient(category_html), progress=lambda m: None)
+    assert crawler.find_resumable_run(slug) is None
+    assert crawler.crawl_category(slug, resume=True) > done_id  # a new run, from page 1
