@@ -400,9 +400,15 @@ class _HungTab:
 
 
 class _HungBrowser:
-    def __init__(self):
+    def __init__(self, profile):
+        import subprocess
+        import sys
+        import types
+
         self.main_tab = _HungTab()
         self.stop_called = False
+        self._process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        self.config = types.SimpleNamespace(uses_custom_data_dir=False, user_data_dir=str(profile))
 
     async def stop(self):
         import asyncio
@@ -411,7 +417,7 @@ class _HungBrowser:
         await asyncio.sleep(3600)  # and does not shut down either
 
 
-def test_a_hung_browser_fails_the_solve_instead_of_blocking_forever(monkeypatch):
+def test_a_hung_browser_fails_the_solve_instead_of_blocking_forever(monkeypatch, tmp_path):
     import asyncio
     import time
     import types
@@ -422,7 +428,9 @@ def test_a_hung_browser_fails_the_solve_instead_of_blocking_forever(monkeypatch)
 
     monkeypatch.setattr(clearance, "_SETUP_ALLOWANCE", 0.05)
     monkeypatch.setattr(clearance, "_STOP_TIMEOUT", 0.05)
-    browser = _HungBrowser()
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    browser = _HungBrowser(profile)
 
     async def start(headless):
         return browser
@@ -432,3 +440,5 @@ def test_a_hung_browser_fails_the_solve_instead_of_blocking_forever(monkeypatch)
         asyncio.run(clearance._solve(types.SimpleNamespace(start=start), "https://example.invalid/", 0.05))
     assert time.monotonic() - t0 < 5
     assert browser.stop_called
+    assert browser._process.poll() is not None  # killed, not left behind
+    assert not profile.exists()

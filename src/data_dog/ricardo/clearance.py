@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import time
 from dataclasses import dataclass
 
@@ -102,6 +103,7 @@ async def _solve(uc, url: str, timeout_s: float) -> Clearance:
                 await asyncio.wait_for(browser.stop(), _STOP_TIMEOUT)
             except Exception as e:  # a cleanup error or a hung stop must not mask the solve result
                 log.debug("could not stop the browser cleanly: %r", e)
+                _kill(browser)
     log.info(
         "solved the challenge (cookie %s, article page %s, user agent %s)",
         "yes" if cookie else "no",
@@ -109,6 +111,22 @@ async def _solve(uc, url: str, timeout_s: float) -> Clearance:
         user_agent,
     )
     return Clearance(cookie=cookie, user_agent=user_agent, page_html=page_html)
+
+
+def _kill(browser) -> None:
+    """Kill a Chrome whose ``stop`` failed, and remove its temporary profile. ``stop`` asks Chrome
+    to close before it terminates the process, so a frozen Chrome hangs it there, and by then it
+    has dropped its own exit cleanup: without this every such solve leaves a Chrome behind."""
+    process = getattr(browser, "_process", None)
+    try:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(5)
+    except Exception as e:
+        log.warning("could not kill the browser: %r", e)
+    config = getattr(browser, "config", None)
+    if config is not None and not config.uses_custom_data_dir:
+        shutil.rmtree(config.user_data_dir, ignore_errors=True)
 
 
 async def _navigate(tab, url: str) -> None:
