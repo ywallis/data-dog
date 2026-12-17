@@ -157,11 +157,21 @@ def test_category_page_raises_challenge_error_for_challenge_html(monkeypatch):
 
 
 def test_category_page_reraises_parse_error_for_unchallenged_html(monkeypatch):
-    session = FakeSession([FakeResponse(200, "<html>not a category page</html>")])
+    session = FakeSession([FakeResponse(200, "<html>not a category page</html>")] * 3)
     client = _client_with_session(monkeypatch, session)
 
-    with pytest.raises(ParseError, match="no __next_f payload"):
+    with pytest.raises(ParseError, match=r"no __next_f payload.*3 attempts"):
         client.fetch_category_page("agrar-forst-bauen-79574")
+    assert session.calls == 3  # fetched again twice before giving up
+
+
+def test_category_page_without_search_data_is_fetched_again(monkeypatch, category_html):
+    """A 200 page without the search data is a passing fault of ricardo, not a layout change."""
+    session = FakeSession([FakeResponse(200, "<html>not a category page</html>"), FakeResponse(200, category_html)])
+    client = _client_with_session(monkeypatch, session)
+
+    page = client.fetch_category_page("agrar-forst-bauen-79574")
+    assert len(page.articles) == 60 and session.calls == 2
 
 
 def test_article_page_drops_stored_clearance_after_challenge_error(monkeypatch):
