@@ -1039,3 +1039,22 @@ def test_listings_pages_share_one_total_and_one_order(tmp_db, category_html):
     empty = api.get("/listings", params={"status": "any", "limit": 0}).json()
     assert empty["total"] == 60 and empty["items"] == []
     assert api.get("/listings", params={"q": "no such title anywhere"}).json()["total"] == 0
+
+
+def test_a_page_without_breadcrumbs_still_names_its_category(tmp_db, category_html):
+    """ricardo now and then leaves the breadcrumbs out. A refresh must stay a refresh then, not
+    take the category for never crawled and start a full crawl; and a run must keep its category."""
+    from data_dog.db import ScrapeRun, get_session
+
+    slug = "agrar-forst-bauen-79574"
+    client, _ = _crawl(category_html)
+    bare = client.page.model_copy(update={"breadcrumbs": [], "children": []})
+    assert bare.category_id == 79574
+    assert bare.model_copy(update={"slug": "no-id-here"}).category_id is None
+    client.page = bare
+    crawler = Crawler(client=client, progress=lambda m: None)
+    for run_id, kind in ((crawler.refresh_category(slug), "refresh"), (crawler.closing_pass(slug), "closing"),
+                         (crawler.crawl_category(slug), "full")):
+        with get_session() as s:
+            run = s.get(ScrapeRun, run_id)
+            assert (run.kind, run.status, run.category_id) == (kind, "done", 79574)
