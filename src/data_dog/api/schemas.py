@@ -77,7 +77,8 @@ class ListingDetailOut(ListingOut):
 class DetailIn(BaseModel):
     author: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
         description="who adds the details, e.g. an agent name or a user handle; surrounding whitespace is removed")
-    data: dict = Field(description="free-form JSON object; checked against the category's detail schema when one applies")
+    data: dict = Field(
+        description="free-form JSON object; checked against the category's detail schema when one applies")
 
 
 class DetailOut(BaseModel):
@@ -212,7 +213,8 @@ class WatchIn(BaseModel):
 
     slugs: list[str] = Field(min_length=1, description="category slugs, e.g. uhren-81990")
     every: int = Field(3600, gt=0, description="seconds between refresh passes")
-    full_every: int = Field(86400, ge=0, description="seconds between full crawls (0 = always full); ignored with full_at")
+    full_every: int = Field(
+        86400, ge=0, description="seconds between full crawls (0 = always full); ignored with full_at")
     closing_every: int = Field(600, ge=0, description="seconds between closing passes (0 = none)")
     full_at: str | None = Field(None, description="HH:MM Zurich time for the daily full crawl")
 

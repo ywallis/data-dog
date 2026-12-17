@@ -14,8 +14,8 @@ from sqlalchemy.dialects import sqlite
 from sqlalchemy.schema import CreateTable
 
 from data_dog.db import get_engine, get_session, init_db
-from data_dog.db.session import reset_engine
 from data_dog.db.models import Base, Listing, PriceObservation, ScrapeRun
+from data_dog.db.session import reset_engine
 
 MIGRATED_COLUMNS = {"source_category_id", "enrich_state", "outcome_source", "enrich_reason", "enrich_updated_at"}
 
@@ -72,7 +72,9 @@ def _seed_legacy(engine) -> None:
         # neither closed nor enriched: nothing to backfill
         _legacy_listing("listing-c", enriched_at=LATER, enrich_retry_at=EARLIER),
         # enriched once and retried later: enriched_at must beat enrich_retry_at
-        _legacy_listing("listing-d", outcome="withdrawn", enrich_state="done", enriched_at=EARLIER, enrich_retry_at=LATER),
+        _legacy_listing(
+            "listing-d", outcome="withdrawn", enrich_state="done", enriched_at=EARLIER, enrich_retry_at=LATER
+        ),
     ]
     existing = {col["name"] for col in inspect(engine).get_columns("listings")}
     with engine.begin() as conn:
@@ -80,7 +82,10 @@ def _seed_legacy(engine) -> None:
             values = {name: value for name, value in row.items() if name in existing}
             columns = ", ".join(values)
             placeholders = ", ".join(f":{name}" for name in values)
-            params = {name: value.isoformat(sep=" ") if isinstance(value, datetime) else value for name, value in values.items()}
+            params = {
+                name: value.isoformat(sep=" ") if isinstance(value, datetime) else value
+                for name, value in values.items()
+            }
             conn.execute(text(f"INSERT INTO listings ({columns}) VALUES ({placeholders})"), params)
 
     with get_session() as s:
@@ -159,7 +164,7 @@ def test_init_db_adds_the_columns_an_old_listings_table_lacks(old_db):
 
 
 def test_init_db_backfills_outcome_source_and_source_category(old_db):
-    path, engine = old_db
+    path, _engine = old_db
     init_db(path)
     with get_session() as s:
         a, b, c, d = (s.get(Listing, listing_id) for listing_id in ("listing-a", "listing-b", "listing-c", "listing-d"))

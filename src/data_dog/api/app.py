@@ -98,10 +98,14 @@ def _listing_detail_out(row: Listing) -> ListingDetailOut:
 
 
 def _category_out(c: Category) -> CategoryOut:
-    return CategoryOut(id=c.id, name=c.name, slug=c.slug, parent_id=c.parent_id, item_count=c.item_count,
-                       last_scraped_at=c.last_scraped_at, url=f"https://www.ricardo.ch/de/c/{c.slug}/",
-                       outcome_price_floor=settings.outcome_price_floor if c.outcome_price_floor is None else c.outcome_price_floor,
-                       own_floor=c.outcome_price_floor is not None)
+    return CategoryOut(
+        id=c.id, name=c.name, slug=c.slug, parent_id=c.parent_id, item_count=c.item_count,
+        last_scraped_at=c.last_scraped_at, url=f"https://www.ricardo.ch/de/c/{c.slug}/",
+        outcome_price_floor=(
+            settings.outcome_price_floor if c.outcome_price_floor is None else c.outcome_price_floor
+        ),
+        own_floor=c.outcome_price_floor is not None,
+    )
 
 
 def _subtree_ids(session, root_id: int) -> set[int]:
@@ -402,7 +406,9 @@ def _next_verification(s, now: datetime, waiting_manual: bool) -> list[str]:
         active = set(_active_enrich)
     if waiting_manual or s.scalar(select(func.count()).where(Listing.id.in_(active), _VERIFY)):
         return []
-    last = s.scalar(select(func.max(Listing.enrich_updated_at)).where(_VERIFY, Listing.enrich_state.in_(("done", "failed"))))
+    last = s.scalar(select(func.max(Listing.enrich_updated_at)).where(
+        _VERIFY, Listing.enrich_state.in_(("done", "failed")),
+    ))
     if last is not None and last > now - timedelta(seconds=settings.verify_interval):
         return []
     nxt = s.scalar(select(Listing.id).where(
@@ -481,7 +487,9 @@ def create_app() -> FastAPI:
             return {
                 "ok": True,
                 "listings": s.scalar(select(func.count()).select_from(Listing)),
-                "active_listings": s.scalar(select(func.count()).select_from(Listing).where(Listing.status == "active")),
+                "active_listings": s.scalar(
+                    select(func.count()).select_from(Listing).where(Listing.status == "active")
+                ),
                 "categories": s.scalar(select(func.count()).select_from(Category)),
                 "last_run_finished_at": s.scalar(select(func.max(ScrapeRun.finished_at))),
             }
@@ -576,8 +584,15 @@ def create_app() -> FastAPI:
         status: Literal["active", "ended", "gone", "any"] = "active",
     ):
         with get_session() as s:
-            scope = Listing.in_categories(_subtree_ids(s, category_id)) if include_subcategories else Listing.category_id == category_id
-            stmt = select(Listing.has_auction, Listing.has_buy_now, Listing.bid_price, Listing.buy_now_price, Listing.current_price).where(scope)
+            scope = (
+                Listing.in_categories(_subtree_ids(s, category_id))
+                if include_subcategories
+                else Listing.category_id == category_id
+            )
+            stmt = select(
+                Listing.has_auction, Listing.has_buy_now, Listing.bid_price,
+                Listing.buy_now_price, Listing.current_price,
+            ).where(scope)
             if status != "any":
                 stmt = stmt.where(Listing.status == status)
             rows = s.execute(stmt).all()
@@ -594,10 +609,16 @@ def create_app() -> FastAPI:
     def list_listings(
         category_id: int | None = None,
         include_subcategories: bool = True,
-        status: Literal["active", "ended", "gone", "closed", "any"] = Query("active", description="closed = ended or gone"),
-        outcome: Literal["sold", "unsold", "withdrawn"] | None = Query(None, description="only closed listings with this outcome"),
+        status: Literal["active", "ended", "gone", "closed", "any"] = Query(
+            "active", description="closed = ended or gone"
+        ),
+        outcome: Literal["sold", "unsold", "withdrawn"] | None = Query(
+            None, description="only closed listings with this outcome"
+        ),
         outcome_source: Literal["inferred", "verified"] | None = Query(
-            None, description="verified = outcome read from the article page; inferred = from the last search observation"),
+            None,
+            description="verified = outcome read from the article page; inferred = from the last search observation",
+        ),
         type: Literal["auction", "buy_now", "any"] = Query(
             "any",
             description="auction = listings with an auction, priced by bid_price; buy_now = listings that can be "
@@ -610,17 +631,27 @@ def create_app() -> FastAPI:
         condition: str | None = None,
         seller_id: str | None = None,
         ending_before: datetime | None = None,
-        started_after: datetime | None = Query(None, description="ricardo listing start time after this (new on ricardo since ...)"),
-        first_seen_after: datetime | None = Query(None, description="first stored by a crawl after this time (new to this database since ...)"),
+        started_after: datetime | None = Query(
+            None, description="ricardo listing start time after this (new on ricardo since ...)"
+        ),
+        first_seen_after: datetime | None = Query(
+            None, description="first stored by a crawl after this time (new to this database since ...)"
+        ),
         seen_after: datetime | None = Query(None, description="still observed in a crawl after this time"),
-        sort: Literal["price_asc", "price_desc", "ending_soon", "newest", "most_bids", "final_price_desc"] = "ending_soon",
+        sort: Literal[
+            "price_asc", "price_desc", "ending_soon", "newest", "most_bids", "final_price_desc"
+        ] = "ending_soon",
         limit: int = Query(100, le=1000),
         offset: int = Query(0, ge=0),
     ):
         with get_session() as s:
             stmt = select(Listing)
             if category_id is not None:
-                scope = Listing.in_categories(_subtree_ids(s, category_id)) if include_subcategories else Listing.category_id == category_id
+                scope = (
+                    Listing.in_categories(_subtree_ids(s, category_id))
+                    if include_subcategories
+                    else Listing.category_id == category_id
+                )
                 stmt = stmt.where(scope)
             if status == "closed":
                 stmt = stmt.where(Listing.status.in_(("ended", "gone")))
@@ -666,7 +697,10 @@ def create_app() -> FastAPI:
                 "final_price_desc": Listing.final_price.desc().nulls_last(),
             }[sort]
             rows = s.scalars(stmt.order_by(order, Listing.id).limit(limit).offset(offset)).all()
-            return ListingsPage(total=total or 0, limit=limit, offset=offset, price_basis=price_basis, items=[_listing_out(r) for r in rows])
+            return ListingsPage(
+                total=total or 0, limit=limit, offset=offset, price_basis=price_basis,
+                items=[_listing_out(r) for r in rows],
+            )
 
     @app.get("/listings/{listing_id}", response_model=ListingDetailOut)
     def get_listing(listing_id: str):
@@ -682,9 +716,17 @@ def create_app() -> FastAPI:
             if s.get(Listing, listing_id) is None:
                 raise HTTPException(404, "unknown listing")
             rows = s.scalars(
-                select(PriceObservation).where(PriceObservation.listing_id == listing_id).order_by(PriceObservation.observed_at)
+                select(PriceObservation)
+                .where(PriceObservation.listing_id == listing_id)
+                .order_by(PriceObservation.observed_at)
             ).all()
-            return [ObservationOut(observed_at=r.observed_at, bid_price=r.bid_price, buy_now_price=r.buy_now_price, bids_count=r.bids_count) for r in rows]
+            return [
+                ObservationOut(
+                    observed_at=r.observed_at, bid_price=r.bid_price,
+                    buy_now_price=r.buy_now_price, bids_count=r.bids_count,
+                )
+                for r in rows
+            ]
 
     @app.get("/listings/{listing_id}/details", response_model=list[DetailOut])
     def list_details(listing_id: str, author: str | None = None):
@@ -772,7 +814,7 @@ def create_app() -> FastAPI:
         try:
             config.validate()
         except ValueError as e:
-            raise HTTPException(422, str(e))
+            raise HTTPException(422, str(e)) from None
         _save_watch(config, enabled=True)
         _start_watch(config)
         return _watch_out()
@@ -822,7 +864,9 @@ def create_app() -> FastAPI:
         per state."""
         with get_session() as s:
             counts = dict(s.execute(
-                select(Listing.enrich_state, func.count()).where(Listing.enrich_state.is_not(None)).group_by(Listing.enrich_state)
+                select(Listing.enrich_state, func.count())
+                .where(Listing.enrich_state.is_not(None))
+                .group_by(Listing.enrich_state)
             ).all())
             stmt = select(Listing).where(Listing.enrich_state.is_not(None))
             if state:
@@ -919,11 +963,14 @@ def create_app() -> FastAPI:
         route_out = []
         for (method, route), (ms_list, ce, se, last) in routes.items():
             ms_list.sort()
-            route_out.append(RouteStats(method=method, route=route, count=len(ms_list), client_errors=ce, server_errors=se,
-                                        p50_ms=_percentile(ms_list, 0.5), p95_ms=_percentile(ms_list, 0.95), last_at=last))
+            route_out.append(RouteStats(
+                method=method, route=route, count=len(ms_list), client_errors=ce, server_errors=se,
+                p50_ms=_percentile(ms_list, 0.5), p95_ms=_percentile(ms_list, 0.95), last_at=last,
+            ))
         return RequestStats(
             hours=hours, since=since, total=len(rows),
-            client_errors=sum(r.client_errors for r in route_out), server_errors=sum(r.server_errors for r in route_out),
+            client_errors=sum(r.client_errors for r in route_out),
+            server_errors=sum(r.server_errors for r in route_out),
             p50_ms=_percentile(all_ms, 0.5) if all_ms else None, p95_ms=_percentile(all_ms, 0.95) if all_ms else None,
             bucket_seconds=size,
             buckets=[RequestBucket(start=epoch + timedelta(seconds=k), ok=v[0], client_error=v[1], server_error=v[2])
