@@ -114,7 +114,7 @@ def test_scrape_queue_tracks_jobs_triggered_through_the_api(tmp_db, monkeypatch)
     first = api.post("/scrape/a-1", params={"mode": "refresh"}).json()
     api.post("/scrape/b-2", params={"mode": "closing"})
 
-    jobs = api.get("/scrape/queue").json()  # background tasks ran right after each response
+    jobs = api.get("/scrape/queue").json()  # the jobs ran inline (conftest.inline_jobs)
     assert [(j["slug"], j["mode"], j["state"]) for j in jobs] == [
         ("b-2", "closing", "failed"),
         ("a-1", "refresh", "done"),
@@ -193,3 +193,35 @@ def test_enrich_endpoint_stamps_the_change_time(tmp_db, monkeypatch):
     assert api.post("/enrich/1").status_code == 202
     [item] = api.get("/enrich").json()["items"]
     assert item["state"] == "queued" and item["updated_at"] is not None
+
+
+def test_a_queued_crawl_does_not_hold_a_request_thread(tmp_db, monkeypatch, inline_jobs):
+    """A crawl that waits for the scrape lock runs in its own thread, so the request that queued
+    it returns and the request pool stays free. Run inline, this POST would never return."""
+    import importlib
+    import threading
+    import time
+
+    from data_dog.api import create_app
+
+    app_module = importlib.import_module("data_dog.api.app")
+    monkeypatch.setattr(app_module, "_spawn", inline_jobs)  # the real one, in a thread
+    monkeypatch.setattr(app_module, "_jobs", type(app_module._jobs)(maxlen=100))
+
+    class FakeCrawler:
+        def refresh_category(self, slug):
+            return 1
+
+    monkeypatch.setattr(app_module, "Crawler", FakeCrawler)  # no network
+    api = TestClient(create_app())
+    before = set(threading.enumerate())
+    with app_module._scrape_lock:  # another job has the lock
+        assert api.post("/scrape/a-1", params={"mode": "refresh"}).status_code == 202
+        assert api.get("/scrape/queue").json()[0]["state"] == "queued"
+    for t in set(threading.enumerate()) - before:
+        if t.name == "run_crawl":
+            t.join(5)
+    deadline = time.monotonic() + 5
+    while api.get("/scrape/queue").json()[0]["state"] != "done" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert api.get("/scrape/queue").json()[0]["state"] == "done"
