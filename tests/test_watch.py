@@ -69,13 +69,14 @@ def test_a_failing_category_does_not_stop_the_others(tmp_db):
 
 def test_a_rate_limit_ends_the_tick_and_the_pass_runs_again_after_the_wait(tmp_db):
     crawler = FakeCrawler(fail={"b-2": RateLimitedError("https://www.ricardo.ch/de/c/b-2/", 429, 900)})
-    w = Watcher(WatchConfig(slugs=["a-1", "b-2", "c-3"], every=3600, closing_every=600), crawler=crawler)
+    # no closing passes, so the tick is the hour: the loop must sleep the named 900s, not 3600s
+    w = Watcher(WatchConfig(slugs=["a-1", "b-2", "c-3"], every=3600, closing_every=0), crawler=crawler)
     t = threading.Thread(target=w.run, daemon=True)
     t.start()
-    wait_for(lambda: w.activity == "sleeping")
+    wait_for(lambda: any("sleeping 900s" in m for _, m in w.log))
     # c-3 was not asked for: ricardo had just named a wait
     assert [s for _, s in crawler.calls] == ["a-1", "b-2"]
-    assert w.rate_limited_until is not None and any("sleeping 900s" in m for _, m in w.log)
+    assert w.rate_limited_until is not None
     crawler.fail.clear()  # the wait is over
     w._wake.set()
     wait_for(lambda: "c-3" in w.last)

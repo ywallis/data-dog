@@ -217,7 +217,8 @@ class Watcher:
                     last_pass = started
                 elif pass_due:  # the categories after the rate limit still wait for their pass
                     self._pass_now = True
-                sleep = max(penalty, self._tick() - (time.monotonic() - started), 0.0)
+                # after a rate limit the named wait, not the tick: the interrupted pass is due then
+                sleep = penalty or max(self._tick() - (time.monotonic() - started), 0.0)
                 if penalty:
                     self.rate_limited_until = utcnow() + timedelta(seconds=penalty)
                 self.sleeping_until = utcnow() + timedelta(seconds=sleep)
