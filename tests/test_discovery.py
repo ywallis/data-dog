@@ -178,3 +178,29 @@ def test_article_page_drops_stored_clearance_after_challenge_error(monkeypatch):
         client.fetch_article_page("42")
 
     assert client._clearance is None
+
+
+def test_a_parent_run_gets_the_heartbeat_of_its_child_crawls(tmp_db):
+    """A category above the backend limit is crawled child by child. The parent run stores no
+    page of its own, so without the children's heartbeat it would look stale after 20 minutes."""
+    from sqlalchemy import select
+
+    from data_dog.db import ScrapeRun
+
+    root = CategoryNode(category_id=1, name="Root", slug="root-1")
+    a = CategoryNode(category_id=2, name="A", slug="a-2", parent_id=1, count=5)
+    b = CategoryNode(category_id=3, name="B", slug="b-3", parent_id=1, count=5)
+    counts = {1: 100_000, 2: 5, 3: 5}  # 100'000 items: more than 1000 pages of 60
+    client = TreeFakeClient({
+        "root-1": _category_page(1, "root-1", breadcrumbs=[root], children=[a, b], counts=counts),
+        "a-2": _category_page(2, "a-2", breadcrumbs=[root, a], counts=counts),
+        "b-3": _category_page(3, "b-3", breadcrumbs=[root, b], counts=counts),
+    })
+    crawler = Crawler(client=client, progress=lambda m: None)
+    root_run = crawler.crawl_category("root-1")
+    with get_session() as s:
+        runs = {r.slug: r for r in s.scalars(select(ScrapeRun))}
+        assert set(runs) == {"root-1", "a-2", "b-3"} and all(r.status == "done" for r in runs.values())
+        assert runs["root-1"].id == root_run and runs["root-1"].pages_fetched == 0
+        assert runs["root-1"].updated_at == runs["b-3"].updated_at  # the last page a child stored
+    assert crawler._waiting_runs == []
