@@ -67,6 +67,7 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..db import Category, Listing, PriceObservation, ScrapeRun, get_session
+from ..db.models import subtree_ids
 from ..ricardo import Article, ArticleDetail, CategoryNode, ChallengeError, RicardoClient, SrpPage
 from ..ricardo.clearance import ClearanceError
 from ..ricardo.client import RateLimitedError
@@ -507,15 +508,6 @@ class Crawler:
         self._crawl_slices(slug, run_id, lo, mid, extra, depth + 1)
         self._crawl_slices(slug, run_id, mid, hi, extra, depth + 1)
 
-    def _subtree_ids(self, session: Session, root_id: int) -> set[int]:
-        ids = {root_id}
-        frontier = [root_id]
-        while frontier:
-            rows = session.scalars(select(Category.id).where(Category.parent_id.in_(frontier))).all()
-            frontier = [r for r in rows if r not in ids]
-            ids.update(frontier)
-        return ids
-
     @staticmethod
     def close_expired(session: Session, category_ids: set[int] | None = None) -> int:
         """Mark active listings whose end date has passed as ``ended``. Costs no request, so it
@@ -630,7 +622,7 @@ class Crawler:
                 run = session.get(ScrapeRun, run_id)
                 filtered = any(k not in ("sort",) for k in params)
                 if cid is not None and not filtered:  # only a complete, unfiltered crawl can prove absence
-                    subtree = self._subtree_ids(session, cid)
+                    subtree = subtree_ids(session, cid)
                     self.close_expired(session, subtree)
                     self._close_missing(session, run, subtree)
                     cat = session.get(Category, cid)
@@ -735,7 +727,7 @@ class Crawler:
             with get_session() as session:
                 run = session.get(ScrapeRun, run_id)
                 if cid is not None:
-                    run.items_closed = self.close_expired(session, self._subtree_ids(session, cid))
+                    run.items_closed = self.close_expired(session, subtree_ids(session, cid))
                 run.status = "done"
                 run.finished_at = utcnow()
                 self.progress(
@@ -800,7 +792,7 @@ class Crawler:
             with get_session() as session:
                 run = session.get(ScrapeRun, run_id)
                 if cid is not None:
-                    run.items_closed = self.close_expired(session, self._subtree_ids(session, cid))
+                    run.items_closed = self.close_expired(session, subtree_ids(session, cid))
                 run.status = "done"
                 run.finished_at = utcnow()
                 self.progress(

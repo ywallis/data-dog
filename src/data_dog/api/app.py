@@ -25,7 +25,7 @@ from jsonschema.exceptions import SchemaError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
-from sqlalchemy import Integer, cast, delete, func, literal, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from starlette.concurrency import run_in_threadpool
 
 from ..config import settings
@@ -40,6 +40,7 @@ from ..db import (
     get_session,
     init_db,
 )
+from ..db.models import subtree_ids
 from ..scraper import Crawler, utcnow
 from ..scraper.crawler import reapply_stored_offer_states
 from ..scraper.watch import WatchConfig, Watcher
@@ -106,13 +107,6 @@ def _category_out(c: Category) -> CategoryOut:
         ),
         own_floor=c.outcome_price_floor is not None,
     )
-
-
-def _subtree_ids(session, root_id: int) -> set[int]:
-    """root_id and every descendant id. UNION (not UNION ALL) stops a parent_id cycle."""
-    anchor = select(cast(literal(root_id), Integer).label("id")).cte("subtree", recursive=True)
-    subtree = anchor.union(select(Category.id).where(Category.parent_id == anchor.c.id))
-    return set(session.scalars(select(subtree.c.id)).all())
 
 
 def _schema_from(session, category_id: int | None) -> tuple[int | None, dict | None]:
@@ -588,7 +582,7 @@ def create_app() -> FastAPI:
     ):
         with get_session() as s:
             scope = (
-                Listing.in_categories(_subtree_ids(s, category_id))
+                Listing.in_categories(subtree_ids(s, category_id))
                 if include_subcategories
                 else Listing.category_id == category_id
             )
@@ -651,7 +645,7 @@ def create_app() -> FastAPI:
             stmt = select(Listing)
             if category_id is not None:
                 scope = (
-                    Listing.in_categories(_subtree_ids(s, category_id))
+                    Listing.in_categories(subtree_ids(s, category_id))
                     if include_subcategories
                     else Listing.category_id == category_id
                 )

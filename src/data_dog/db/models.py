@@ -25,7 +25,10 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    cast,
+    literal,
     or_,
+    select,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -56,6 +59,13 @@ class Category(Base):
     # JSON Schema that listing details must match in this category and its subtree, unless a
     # closer category has its own; NULL means details here are not checked
     detail_schema: Mapped[dict | bool | None] = mapped_column(JSONType)
+
+
+def subtree_ids(session, root_id: int) -> set[int]:
+    """root_id and every descendant id. UNION (not UNION ALL) stops a parent_id cycle."""
+    anchor = select(cast(literal(root_id), Integer).label("id")).cte("subtree", recursive=True)
+    subtree = anchor.union(select(Category.id).where(Category.parent_id == anchor.c.id))
+    return set(session.scalars(select(subtree.c.id)).all())
 
 
 class Listing(Base):
