@@ -205,13 +205,21 @@ class RicardoClient:
         """Fetch one page of a category listing. Known params: sort=newest|close_to_end|most_bids,
         offer_type=auction|fixed_price, item_condition=..., seller_type=individual|professionnal."""
         url = self.category_url(slug, page, **params)
-        html = self.get(url)
-        try:
-            return parse_srp_html(html, slug=slug, page=page)
-        except ParseError as e:
-            if is_challenge_html(html):
-                raise ChallengeError(url) from e
-            raise
+        attempts = max(1, settings.parse_retries + 1)
+        for attempt in range(1, attempts + 1):
+            html = self.get(url)
+            try:
+                return parse_srp_html(html, slug=slug, page=page)
+            except ParseError as e:
+                if is_challenge_html(html):
+                    raise ChallengeError(url) from e
+                # ricardo now and then answers 200 with a page that has no search data in it; the
+                # same URL is fine a moment later, and one such page must not cost a whole crawl
+                if attempt == attempts:
+                    raise ParseError(f"{e} ({url}, {len(html)} bytes, {attempts} attempts)") from e
+                log.warning("%s on %s (%d bytes, attempt %d), fetching it again", e, url, len(html), attempt)
+                time.sleep(settings.parse_retry_wait * attempt)
+        raise AssertionError("unreachable")
 
     def fetch_sitemap_category_slugs(self) -> list[str]:
         """All category slugs (with ids) from the public sitemaps; ~1700 entries."""

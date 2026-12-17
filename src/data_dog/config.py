@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     # (resumable) so the caller can back off as a whole. ricardo answered with 503 + 1800s and
     # 429 + 550s after a burst; six retries of 60s against that only make it worse.
     max_retry_after: float = 120.0
+    # A category page that arrives with HTTP 200 but without the search data in it is fetched
+    # again this many times, waiting parse_retry_wait seconds longer each time. On the live
+    # database this was the usual reason a full crawl failed ("srp-data query not found"), a few
+    # times a month at a random page; a layout change fails the same way after the retries.
+    parse_retries: int = 2
+    parse_retry_wait: float = 5.0
     # ricardo's search backend serves at most this many pages (60 items each) per query.
     backend_page_limit: int = 1000
     page_size: int = 60
