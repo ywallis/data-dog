@@ -1,9 +1,20 @@
 import gzip
+import os
 from pathlib import Path
 
 import pytest
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def pytest_collection_modifyitems(config, items):
+    if not os.environ.get("DATADOG_TEST_DATABASE_URL"):
+        return
+    for item in items:
+        if Path(str(item.fspath)).name == "test_migrate.py":
+            item.add_marker(
+                pytest.mark.skip(reason="test_migrate.py builds SQLite DDL on purpose; not run on Postgres")
+            )
 
 
 @pytest.fixture(scope="session")
@@ -20,8 +31,23 @@ def article_html() -> str:
 
 @pytest.fixture()
 def tmp_db(tmp_path, monkeypatch):
+    from sqlalchemy import text
+
     from data_dog import config
     from data_dog.db import session as dbs
+
+    postgres_url = os.environ.get("DATADOG_TEST_DATABASE_URL")
+    if postgres_url:
+        monkeypatch.setattr(config.settings, "database_url", postgres_url)
+        dbs.reset_engine()
+        engine = dbs.get_engine()
+        with engine.begin() as conn:
+            conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+            conn.execute(text("CREATE SCHEMA public"))
+        dbs.init_db()
+        yield postgres_url
+        dbs.reset_engine()
+        return
 
     path = tmp_path / "test.db"
     monkeypatch.setattr(config.settings, "db_path", path)
