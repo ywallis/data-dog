@@ -170,3 +170,34 @@ def test_an_enabled_watch_starts_again_with_the_api(tmp_db, monkeypatch):
     monkeypatch.setattr(app_module, "_watch_thread", None)
     with TestClient(app) as api:
         assert not api.get("/watch").json()["running"]
+
+
+def test_latest_run_lookups_ask_the_database_for_one_row(tmp_db):
+    """``.first()`` reads one row, but without LIMIT the driver has fetched every run by then."""
+    from sqlalchemy import event
+
+    from data_dog.db import Category, ScrapeRun, get_session
+    from data_dog.db.session import get_engine
+    from data_dog.scraper import Crawler, utcnow
+
+    with get_session() as s:
+        s.add(Category(id=1, slug="a-1"))
+        s.flush()
+        s.add_all(ScrapeRun(slug="a-1", category_id=1, started_at=utcnow(), status="done") for _ in range(3))
+    statements = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "FROM scrape_runs" in statement:
+            statements.append(statement)
+
+    engine = get_engine()
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        crawler = Crawler(client=object(), progress=lambda m: None)
+        with get_session() as s:
+            assert crawler.last_completed_run(s, 1) is not None
+        assert crawler.find_resumable_run("a-1") is None
+        assert not Watcher(WatchConfig(slugs=["a-1"]), crawler=FakeCrawler()).full_is_due("a-1")
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert len(statements) >= 3 and all("LIMIT" in s or "max(" in s.lower() for s in statements)
