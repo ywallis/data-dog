@@ -70,7 +70,7 @@ class SrpPage(BaseModel):
         if self.breadcrumbs:
             return self.breadcrumbs[-1].category_id
         tail = self.slug.rsplit("-", 1)[-1]
-        return int(tail) if tail.isdigit() else None
+        return int(tail) if tail.isascii() and tail.isdigit() else None
 
 
 class ArticleImage(BaseModel):
