@@ -176,6 +176,9 @@ class Crawler:
     def __init__(self, client: RicardoClient | None = None, progress: ProgressFn | None = None):
         self.client = client or RicardoClient()
         self.progress = progress or (lambda msg: log.info(msg))
+        # runs that wait while a child category is crawled; a page stored for the child is their
+        # heartbeat too, else a parent looks stale (and resumable) after stale_run_after seconds
+        self._waiting_runs: list[int] = []
 
     # -- categories --------------------------------------------------------------------------
     def upsert_categories(
@@ -480,6 +483,10 @@ class Crawler:
                 assert run is not None
                 run.pages_fetched += 1
                 run.updated_at = now
+                if self._waiting_runs:
+                    session.execute(
+                        update(ScrapeRun).where(ScrapeRun.id.in_(self._waiting_runs)).values(updated_at=now)
+                    )
                 self._store_page(session, page.articles, run, first.category_id, now)
             if n % 10 == 0 or not page.articles:
                 self.progress(f"{slug_label}: page {n}/{max_pages} ({len(page.articles)} items)")
@@ -657,12 +664,14 @@ class Crawler:
                 self._crawl_slices(slug, run_id, 0.0, settings.price_ceiling, dict(params))
             else:
                 # Too big for one query: walk the children instead. Each child gets its own run.
-                for child in first.children:
-                    if (child.count or 0) == 0:
-                        continue
-                    self.crawl_category(child.slug, **params)
-                with get_session() as session:  # still record this run as done
-                    run = session.get(ScrapeRun, run_id)
+                self._waiting_runs.append(run_id)
+                try:
+                    for child in first.children:
+                        if (child.count or 0) == 0:
+                            continue
+                        self.crawl_category(child.slug, **params)
+                finally:
+                    self._waiting_runs.pop()
             with get_session() as session:
                 run = session.get(ScrapeRun, run_id)
                 filtered = any(k not in ("sort",) for k in params)
