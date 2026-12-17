@@ -255,7 +255,9 @@ listing is flagged `gone` only after two consecutive misses.
 `postgresql+psycopg://data_dog:PASSWORD@192.168.10.23:5432/data_dog`). Otherwise SQLite in WAL
 mode (`data-dog.db`, override with `DATADOG_DB_PATH`) so the API can read while a crawl writes.
 The tests always use a temporary SQLite file. `data-dog copy-sqlite [FILE]` copies a SQLite file
-into an empty Postgres database once.
+into an empty Postgres database once. On Postgres the API creates the `pg_trgm` extension and a
+trigram index on the listing titles at startup, so `GET /listings?q=` does not read every title
+(about 20 MB for 165,000 listings). Set `DATADOG_TITLE_SEARCH_INDEX=false` to leave that out.
 
 * `listings`: one row per ricardo id with the latest values, `current_price`, a `status` and a
   `missed_runs` counter. `ended`: missing from a crawl and past its end date. `gone`: not yet due

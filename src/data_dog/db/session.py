@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -8,6 +9,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from ..config import settings
 from .models import Base
+
+log = logging.getLogger(__name__)
 
 _engine = None
 _SessionLocal: sessionmaker | None = None
@@ -46,6 +49,27 @@ def init_db(db_path: Path | str | None = None) -> None:
     engine = get_engine(db_path)
     Base.metadata.create_all(engine)
     _migrate(engine)
+    _ensure_title_search_index(engine)
+
+
+def _ensure_title_search_index(engine) -> None:
+    """A trigram index for the title search of ``GET /listings?q=`` on Postgres. Without it every
+    search reads the title of each listing that passes the other filters, and that search is
+    most of what the API is asked. ``Listing.title.icontains`` compiles to ``title ILIKE`` on
+    Postgres, which a trigram index on the column serves. A query of one or two characters has no trigram and
+    still scans. Not being allowed to create the extension is not an error: search stays slow."""
+    if engine.dialect.name != "postgresql" or not settings.title_search_index:
+        return
+    from sqlalchemy import text
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_listings_title_trgm ON listings USING gin (title gin_trgm_ops)"
+            ))
+    except Exception as e:
+        log.warning("no trigram index for title search (%s); searches scan the listings", e)
 
 
 # statements that run once, right after _migrate adds the column they belong to
