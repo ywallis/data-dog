@@ -82,8 +82,9 @@ def test_a_rate_limit_ends_the_tick_and_the_pass_runs_again_after_the_wait(tmp_d
     wait_for(lambda: "c-3" in w.last)
     w.stop()
     t.join(5)
-    # the same pass again, not closing passes until the next hour
-    assert crawler.calls[2:5] == [("full", "a-1"), ("full", "b-2"), ("full", "c-3")]
+    # the pass goes on where the rate limit ended it: a-1 had its crawl and is not asked again
+    assert crawler.calls[2:4] == [("full", "b-2"), ("full", "c-3")]
+    assert ("full", "a-1") not in crawler.calls[1:4]
 
 
 def test_stop_aborts_a_pass_at_its_next_progress_message(tmp_db):
