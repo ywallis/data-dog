@@ -35,7 +35,10 @@ def test_429_rotates_session_slows_down_and_recovers(monkeypatch):
     sleeps = []
     monkeypatch.setattr("data_dog.ricardo.client.time.sleep", lambda s: sleeps.append(s))
     client = RicardoClient(min_interval=0)
-    sessions = [FakeSession([FakeResponse(429, headers={"retry-after": "3"})]), FakeSession([FakeResponse(200, "fresh")])]
+    sessions = [
+        FakeSession([FakeResponse(429, headers={"retry-after": "3"})]),
+        FakeSession([FakeResponse(200, "fresh")]),
+    ]
     monkeypatch.setattr(client, "_new_session", lambda: sessions.pop(0))
     monkeypatch.setattr(client, "_session", sessions.pop(0))
 
@@ -72,7 +75,9 @@ def test_retry_after_on_503_is_honoured(monkeypatch):
     sleeps = []
     monkeypatch.setattr("data_dog.ricardo.client.time.sleep", lambda s: sleeps.append(s))
     client = RicardoClient(min_interval=0)
-    monkeypatch.setattr(client, "_session", FakeSession([FakeResponse(503, headers={"retry-after": "7"}), FakeResponse(200, "ok")]))
+    monkeypatch.setattr(
+        client, "_session", FakeSession([FakeResponse(503, headers={"retry-after": "7"}), FakeResponse(200, "ok")])
+    )
     assert client.get("https://example/x") == "ok"
     assert sleeps == [7.0]
 

@@ -175,7 +175,9 @@ class Crawler:
         self.progress = progress or (lambda msg: log.info(msg))
 
     # -- categories --------------------------------------------------------------------------
-    def upsert_categories(self, session: Session, nodes: Iterable[CategoryNode], children_known_for: int | None = None) -> None:
+    def upsert_categories(
+        self, session: Session, nodes: Iterable[CategoryNode], children_known_for: int | None = None
+    ) -> None:
         now = utcnow()
         for n in nodes:
             cat = session.get(Category, n.category_id)
@@ -210,7 +212,11 @@ class Crawler:
                 cid = int(slug.rsplit("-", 1)[-1])
                 cat = session.get(Category, cid)
                 if cat is None:
-                    session.add(Category(id=cid, slug=slug, item_count=page.category_counts.get(cid), counts_updated_at=utcnow()))
+                    session.add(
+                        Category(
+                            id=cid, slug=slug, item_count=page.category_counts.get(cid), counts_updated_at=utcnow()
+                        )
+                    )
             self.upsert_categories(session, page.breadcrumbs + page.children, children_known_for=page.category_id)
             self.refresh_counts(session, page)
         return len(slugs)
@@ -330,7 +336,9 @@ class Crawler:
             row.enriched_at = utcnow()
         return True
 
-    def enrich_listing(self, listing_id: str, *, lock: threading.Lock | None = None, progress: ProgressFn | None = None) -> None:
+    def enrich_listing(
+        self, listing_id: str, *, lock: threading.Lock | None = None, progress: ProgressFn | None = None
+    ) -> None:
         """Fetch one article page and store it, retrying a Cloudflare challenge or rate limit with
         exponential backoff rather than failing at once. ``lock`` serialises each attempt against
         other ricardo jobs (the API passes its scrape lock); it is held only around an attempt, so
@@ -367,11 +375,19 @@ class Crawler:
                     error=f"attempt {attempt}/{attempts}: {type(last).__name__}: {last}",
                     retry_at=utcnow() + timedelta(seconds=wait),
                 )
-            tell(f"enrich {listing_id}: rate limited ({type(last).__name__}: {last}); retry {attempt}/{attempts - 1} in {wait:.0f}s")
+            tell(
+                f"enrich {listing_id}: rate limited ({type(last).__name__}: {last}); "
+                f"retry {attempt}/{attempts - 1} in {wait:.0f}s"
+            )
             time.sleep(wait)
             delay *= 2
         with get_session() as session:
-            self.set_enrich_state(session, listing_id, "failed", error=f"gave up after {attempts} attempts: {type(last).__name__}: {last}")
+            self.set_enrich_state(
+                session,
+                listing_id,
+                "failed",
+                error=f"gave up after {attempts} attempts: {type(last).__name__}: {last}",
+            )
         tell(f"enrich {listing_id}: gave up after {attempts} attempts, {type(last).__name__}: {last}")
 
     def _register_leaf_categories(self, session: Session, articles: Iterable[Article], root_id: int | None) -> None:
@@ -387,7 +403,9 @@ class Crawler:
             if cid != root_id and session.get(Category, cid) is None:
                 session.add(Category(id=cid, slug=f"unknown-{cid}", parent_id=root_id))
 
-    def _paginate(self, slug: str, first: SrpPage, run_id: int, start_page: int = 1, label: str = "", **params: str) -> None:
+    def _paginate(
+        self, slug: str, first: SrpPage, run_id: int, start_page: int = 1, label: str = "", **params: str
+    ) -> None:
         max_pages = min(first.backend_page_limit, (first.total_articles_count // first.page_size) + 3)
         n = start_page
         page = first if n == 1 else self.client.fetch_category_page(slug, n, **params)
@@ -414,13 +432,16 @@ class Crawler:
     def _price_params(lo: float, hi: float) -> dict[str, str]:
         return {"range_filters.price.min": _fmt_price(lo), "range_filters.price.max": _fmt_price(hi)}
 
-    def _crawl_slices(self, slug: str, run_id: int, lo: float, hi: float, extra: dict[str, str], depth: int = 0) -> None:
+    def _crawl_slices(
+        self, slug: str, run_id: int, lo: float, hi: float, extra: dict[str, str], depth: int = 0
+    ) -> None:
         """Crawl listings of ``slug`` priced in [lo, hi], splitting the range until each query is
         small enough for stable pagination."""
         params = {**extra, **self._price_params(lo, hi)}
         first = self.client.fetch_category_page(slug, 1, **params)
         total = first.total_articles_count
-        label = f" [{params['range_filters.price.min']}-{params['range_filters.price.max']} CHF" + (f", {extra['offer_type']}" if "offer_type" in extra else "") + "]"
+        offer = f", {extra['offer_type']}" if "offer_type" in extra else ""
+        label = f" [{params['range_filters.price.min']}-{params['range_filters.price.max']} CHF{offer}]"
         if total == 0:
             return
         if total <= settings.max_items_per_query or depth > 40:
@@ -458,7 +479,9 @@ class Crawler:
         """Mark active listings whose end date has passed as ``ended``. Costs no request, so it
         runs on every full crawl and refresh; ``category_ids`` restricts it to a subtree and to
         listings that a search of the subtree returned."""
-        stmt = update(Listing).where(Listing.status == "active", Listing.end_date.is_not(None), Listing.end_date <= utcnow())
+        stmt = update(Listing).where(
+            Listing.status == "active", Listing.end_date.is_not(None), Listing.end_date <= utcnow()
+        )
         if category_ids is not None:
             stmt = stmt.where(Listing.in_categories(category_ids))
         return session.execute(stmt.values(**_ended_values())).rowcount or 0
@@ -470,7 +493,9 @@ class Crawler:
         now = utcnow()
         base = (Listing.in_categories(category_ids), Listing.status == "active", Listing.last_seen_at < run.started_at)
         ended = session.execute(
-            update(Listing).where(*base, Listing.end_date.is_not(None), Listing.end_date <= now).values(**_ended_values())
+            update(Listing)
+            .where(*base, Listing.end_date.is_not(None), Listing.end_date <= now)
+            .values(**_ended_values())
         ).rowcount
         session.execute(update(Listing).where(*base).values(missed_runs=Listing.missed_runs + 1))
         going = (*base, Listing.missed_runs >= settings.gone_after_misses)
@@ -507,7 +532,9 @@ class Crawler:
     def find_resumable_run(self, slug: str) -> ScrapeRun | None:
         with get_session() as session:
             return session.scalars(
-                select(ScrapeRun).where(ScrapeRun.slug == slug, ScrapeRun.status == "failed", ScrapeRun.kind == "full").order_by(ScrapeRun.id.desc())
+                select(ScrapeRun)
+                .where(ScrapeRun.slug == slug, ScrapeRun.status == "failed", ScrapeRun.kind == "full")
+                .order_by(ScrapeRun.id.desc())
             ).first()
 
     def crawl_category(self, slug: str, resume: bool = False, **params: str) -> int:
@@ -583,7 +610,15 @@ class Crawler:
         return run_id
 
     # -- incremental refresh -------------------------------------------------------------------
-    def _walk(self, slug: str, run_id: int, label: str, stop: Callable[[SrpPage], bool], first: SrpPage | None = None, **params: str) -> None:
+    def _walk(
+        self,
+        slug: str,
+        run_id: int,
+        label: str,
+        stop: Callable[[SrpPage], bool],
+        first: SrpPage | None = None,
+        **params: str,
+    ) -> None:
         """Page through ``slug`` with ``params`` and upsert, until ``stop(page)`` says the rest of
         the order cannot contain anything we want, the page is empty, or ``refresh_max_pages``."""
         n = 1
@@ -623,14 +658,23 @@ class Crawler:
         # so "new" means started after that run *began*, minus a little clock slack
         cutoff = since - timedelta(minutes=1)
         with get_session() as session:
-            run = ScrapeRun(slug=slug, started_at=utcnow(), kind="refresh", category_id=cid, reported_total=first.total_articles_count)
+            run = ScrapeRun(
+                slug=slug,
+                started_at=utcnow(),
+                kind="refresh",
+                category_id=cid,
+                reported_total=first.total_articles_count,
+            )
             session.add(run)
             session.flush()
             run_id = run.id
             self.upsert_categories(session, first.breadcrumbs + first.children, children_known_for=cid)
             self.refresh_counts(session, first)
         try:
-            self.progress(f"{slug}: refresh, {first.total_articles_count} items reported, new since {since:%Y-%m-%d %H:%M}, ending within {horizon / 3600:.1f}h")
+            self.progress(
+                f"{slug}: refresh, {first.total_articles_count} items reported, "
+                f"new since {since:%Y-%m-%d %H:%M}, ending within {horizon / 3600:.1f}h"
+            )
 
             def no_new_left(page: SrpPage) -> bool:
                 starts = [_naive_utc(a.start_date) for a in page.articles if not a.is_promo and a.start_date]
@@ -686,7 +730,13 @@ class Crawler:
         first = self.client.fetch_category_page(slug, 1, **params)
         cid = first.category_id
         with get_session() as session:
-            run = ScrapeRun(slug=slug, started_at=utcnow(), kind="closing", category_id=cid, reported_total=first.total_articles_count)
+            run = ScrapeRun(
+                slug=slug,
+                started_at=utcnow(),
+                kind="closing",
+                category_id=cid,
+                reported_total=first.total_articles_count,
+            )
             session.add(run)
             session.flush()
             run_id = run.id
@@ -697,7 +747,14 @@ class Crawler:
                 ends = [_naive_utc(a.end_date) for a in page.articles if not a.is_promo and a.end_date]
                 return bool(ends) and max(ends) > edge
 
-            self._walk(slug, run_id, f" [closing >={params['range_filters.price.min']} CHF]", beyond_horizon, first=first, **params)
+            self._walk(
+                slug,
+                run_id,
+                f" [closing >={params['range_filters.price.min']} CHF]",
+                beyond_horizon,
+                first=first,
+                **params,
+            )
             with get_session() as session:
                 run = session.get(ScrapeRun, run_id)
                 if cid is not None:

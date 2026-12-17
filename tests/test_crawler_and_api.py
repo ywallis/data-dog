@@ -13,7 +13,14 @@ def _shift_end_dates(page):
     earliest is a day from now, otherwise the expired sweep closes them on the first crawl."""
     ends = [a.end_date for a in page.articles if a.end_date]
     delta = (datetime.now(UTC) + timedelta(days=1)) - min(ends)
-    return page.model_copy(update={"articles": [a.model_copy(update={"end_date": a.end_date + delta}) if a.end_date else a for a in page.articles]})
+    return page.model_copy(
+        update={
+            "articles": [
+                a.model_copy(update={"end_date": a.end_date + delta}) if a.end_date else a
+                for a in page.articles
+            ]
+        }
+    )
 
 
 class FakeClient:
@@ -27,12 +34,18 @@ class FakeClient:
         arts = self.page.articles
         lo, hi = params.get("range_filters.price.min"), params.get("range_filters.price.max")
         if lo is not None:
-            arts = [a for a in arts if a.current_price is not None and float(lo) <= a.current_price <= float(hi or "inf")]
+            arts = [
+                a
+                for a in arts
+                if a.current_price is not None and float(lo) <= a.current_price <= float(hi or "inf")
+            ]
         if params.get("offer_type") == "auction":
             arts = [a for a in arts if a.has_auction]
         elif params.get("offer_type") == "fixed_price":
             arts = [a for a in arts if a.has_buy_now]
-        p = self.page.model_copy(update={"page": page, "articles": arts if page == 1 else [], "total_articles_count": len(arts)})
+        p = self.page.model_copy(
+            update={"page": page, "articles": arts if page == 1 else [], "total_articles_count": len(arts)}
+        )
         return p  # page 2 is always empty -> pagination stops
 
 
@@ -98,12 +111,14 @@ def test_price_change_adds_observation_and_missing_listing_is_closed(tmp_db, cat
     expired = dropped.model_copy(update={"end_date": datetime.now(UTC) - timedelta(days=1)})
     future = vanished.model_copy(update={"end_date": datetime.now(UTC) + timedelta(days=30)})
     rest = client.page.articles[3:]
-    crawl = lambda: Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
+    def crawl():
+        Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
+
     # crawl 2: the dropped listing shows up one last time with an expired end date
-    client.page = client.page.model_copy(update={"articles": [bumped, expired, future] + rest})
+    client.page = client.page.model_copy(update={"articles": [bumped, expired, future, *rest]})
     crawl()
     # crawl 3: dropped and vanished are both missing
-    client.page = client.page.model_copy(update={"articles": [bumped] + rest})
+    client.page = client.page.model_copy(update={"articles": [bumped, *rest]})
     crawl()
     with get_session() as s:
         obs = s.scalars(select(PriceObservation).where(PriceObservation.listing_id == victim.id)).all()
@@ -118,7 +133,7 @@ def test_price_change_adds_observation_and_missing_listing_is_closed(tmp_db, cat
         v = s.get(Listing, vanished.id)
         assert v.status == "gone" and v.missed_runs == 2
     # crawl 5: it is back -> active again, counter reset
-    client.page = client.page.model_copy(update={"articles": [bumped, future] + rest})
+    client.page = client.page.model_copy(update={"articles": [bumped, future, *rest]})
     crawl()
     with get_session() as s:
         v = s.get(Listing, vanished.id)
@@ -239,7 +254,14 @@ class PagedFakeClient(FakeClient):
             arts.sort(key=lambda a: a.end_date or far)
         arts = [a for a in arts if not a.is_promo]  # keep the order simple: no pinned promos
         chunk = arts[(page - 1) * self.PAGE : page * self.PAGE]
-        return self.page.model_copy(update={"page": page, "page_size": self.PAGE, "articles": chunk, "total_articles_count": len(arts)})
+        return self.page.model_copy(
+            update={
+                "page": page,
+                "page_size": self.PAGE,
+                "articles": chunk,
+                "total_articles_count": len(arts),
+            }
+        )
 
 
 def test_refresh_fetches_only_new_and_ending_soon(tmp_db, category_html, monkeypatch):
@@ -252,9 +274,18 @@ def test_refresh_fetches_only_new_and_ending_soon(tmp_db, category_html, monkeyp
     client = PagedFakeClient(category_html)
     now = datetime.now(UTC)
     # spread end dates over the next 30 days so only a few auctions end "soon"
-    arts = sorted((a for a in client.page.articles if not a.is_promo), key=lambda a: a.id)  # promos are pinned, keep the order simple
+    # promos are pinned, keep the order simple
+    arts = sorted((a for a in client.page.articles if not a.is_promo), key=lambda a: a.id)
     n = len(arts)
-    arts = [a.model_copy(update={"end_date": now + timedelta(hours=1 + i * 12), "start_date": now - timedelta(days=10 + i)}) for i, a in enumerate(arts)]
+    arts = [
+        a.model_copy(
+            update={
+                "end_date": now + timedelta(hours=1 + i * 12),
+                "start_date": now - timedelta(days=10 + i),
+            }
+        )
+        for i, a in enumerate(arts)
+    ]
     client.page = client.page.model_copy(update={"articles": arts})
     crawler = Crawler(client=client, progress=lambda m: None)
 
@@ -268,11 +299,13 @@ def test_refresh_fetches_only_new_and_ending_soon(tmp_db, category_html, monkeyp
     # now: one brand-new listing, and a bid on the auction that ends first
     soon = next(a for a in arts if a.has_auction)
     bumped = soon.model_copy(update={"bid_price": (soon.bid_price or 0) + 5, "bids_count": soon.bids_count + 1})
-    newcomer = arts[-1].model_copy(update={"id": "new-1", "start_date": now + timedelta(minutes=5), "end_date": now + timedelta(days=7)})
+    newcomer = arts[-1].model_copy(
+        update={"id": "new-1", "start_date": now + timedelta(minutes=5), "end_date": now + timedelta(days=7)}
+    )
     # also a change deep in the tail that a refresh must NOT pick up (it ends in 29 days)
     late = arts[-2].model_copy(update={"bid_price": 999.0, "bids_count": 42})
     others = [a for a in arts if a.id not in (soon.id, late.id)]
-    client.page = client.page.model_copy(update={"articles": [bumped, newcomer, late] + others})
+    client.page = client.page.model_copy(update={"articles": [bumped, newcomer, late, *others]})
 
     client.calls = 0
     run2 = crawler.refresh_category("agrar-forst-bauen-79574", horizon=2 * 3600)
@@ -296,7 +329,8 @@ def test_refresh_marks_expired_listings_ended_without_requests(tmp_db, category_
     client, _ = _crawl(category_html)
     victim = next(a for a in client.page.articles if not a.is_promo)  # promos may sit outside the subtree
     expired = victim.model_copy(update={"end_date": datetime.now(UTC) - timedelta(minutes=1)})
-    client.page = client.page.model_copy(update={"articles": [expired] + [a for a in client.page.articles if a.id != victim.id]})
+    others = [a for a in client.page.articles if a.id != victim.id]
+    client.page = client.page.model_copy(update={"articles": [expired, *others]})
     run_id = Crawler(client=client, progress=lambda m: None).refresh_category("agrar-forst-bauen-79574")
     with get_session() as s:
         assert s.get(Listing, victim.id).status == "ended"
@@ -326,13 +360,41 @@ def test_outcomes_are_derived_when_listings_close(tmp_db, category_html):
     arts = [a for a in client.page.articles if not a.is_promo]
     past, future = datetime.now(UTC) - timedelta(minutes=1), datetime.now(UTC) + timedelta(days=30)
     # four listings, one per outcome path; the rest of the page stays as it is
-    won = arts[0].model_copy(update={"has_auction": True, "has_buy_now": False, "bid_price": 120.0, "bids_count": 3, "end_date": past})
-    dead = arts[1].model_copy(update={"has_auction": True, "has_buy_now": False, "bid_price": 5.0, "bids_count": 0, "end_date": past})
-    bought = arts[2].model_copy(update={"has_auction": False, "has_buy_now": True, "buy_now_price": 750.0, "end_date": future})
-    pulled = arts[3].model_copy(update={"has_auction": True, "has_buy_now": False, "bid_price": 1.0, "bids_count": 0, "end_date": future})
+    won = arts[0].model_copy(
+        update={
+            "has_auction": True,
+            "has_buy_now": False,
+            "bid_price": 120.0,
+            "bids_count": 3,
+            "end_date": past,
+        }
+    )
+    dead = arts[1].model_copy(
+        update={
+            "has_auction": True,
+            "has_buy_now": False,
+            "bid_price": 5.0,
+            "bids_count": 0,
+            "end_date": past,
+        }
+    )
+    bought = arts[2].model_copy(
+        update={"has_auction": False, "has_buy_now": True, "buy_now_price": 750.0, "end_date": future}
+    )
+    pulled = arts[3].model_copy(
+        update={
+            "has_auction": True,
+            "has_buy_now": False,
+            "bid_price": 1.0,
+            "bids_count": 0,
+            "end_date": future,
+        }
+    )
     rest = [a for a in client.page.articles if a.id not in {x.id for x in arts[:4]}]
-    crawl = lambda: Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
-    client.page = client.page.model_copy(update={"articles": [won, dead, bought, pulled] + rest})
+    def crawl():
+        Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
+
+    client.page = client.page.model_copy(update={"articles": [won, dead, bought, pulled, *rest]})
     crawl()
     with get_session() as s:
         assert all(s.get(Listing, a.id).outcome is None for a in (bought, pulled))  # still active
@@ -350,7 +412,7 @@ def test_outcomes_are_derived_when_listings_close(tmp_db, category_html):
         assert b.outcome_at == b.last_seen_at
         assert (p.status, p.outcome, p.final_price) == ("gone", "withdrawn", None)
     # a listing seen again loses its outcome
-    client.page = client.page.model_copy(update={"articles": [bought] + rest})
+    client.page = client.page.model_copy(update={"articles": [bought, *rest]})
     crawl()
     with get_session() as s:
         b = s.get(Listing, bought.id)
@@ -379,10 +441,15 @@ def test_closing_pass_fetches_only_expensive_listings_ending_soon(tmp_db, catego
     crawler.crawl_category("agrar-forst-bauen-79574")
     # a late bid on the expensive auction that ends first, and on a cheap one
     expensive, cheap = arts[0], arts[1]
-    client.page = client.page.model_copy(update={"articles": [
-        expensive.model_copy(update={"bid_price": 1250.0, "bids_count": 7}),
-        cheap.model_copy(update={"bid_price": 60.0, "bids_count": 2}),
-    ] + arts[2:]})
+    client.page = client.page.model_copy(
+        update={
+            "articles": [
+                expensive.model_copy(update={"bid_price": 1250.0, "bids_count": 7}),
+                cheap.model_copy(update={"bid_price": 60.0, "bids_count": 2}),
+                *arts[2:],
+            ]
+        }
+    )
     client.calls = 0
     run_id = crawler.closing_pass("agrar-forst-bauen-79574", horizon=3600, floor=500)
     with get_session() as s:
@@ -392,7 +459,7 @@ def test_closing_pass_fetches_only_expensive_listings_ending_soon(tmp_db, catego
         assert s.get(Listing, cheap.id).bid_price == 50.0  # below the floor: not fetched
         # PagedFakeClient pages by 10: the expensive listings ending within the hour fit on page 1
         assert run.pages_fetched == 1 and run.items_seen <= 10
-        assert all(l.status == "active" for l in s.query(Listing).all())
+        assert all(row.status == "active" for row in s.query(Listing).all())
     assert client.calls == 1
     assert client.last_params == {"sort": "close_to_end", "range_filters.price.min": "500"}
 
@@ -436,7 +503,9 @@ def test_listing_filed_outside_the_tree_is_closed_by_its_search(tmp_db, category
         row = s.get(Listing, victim.id)
         assert row.category_id == 99999 and row.source_category_id == client.page.category_id
         row.end_date = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)
-    body = TestClient(create_app()).get("/listings", params={"category_id": client.page.category_id, "limit": 200}).json()
+    body = TestClient(create_app()).get(
+        "/listings", params={"category_id": client.page.category_id, "limit": 200}
+    ).json()
     assert victim.id in {i["id"] for i in body["items"]}
     client.page = client.page.model_copy(update={"articles": [a for a in client.page.articles if a.id != victim.id]})
     crawler.refresh_category("agrar-forst-bauen-79574")

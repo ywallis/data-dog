@@ -14,7 +14,8 @@ app = typer.Typer(no_args_is_help=True, help="ricardo.ch category price scraper"
 
 @app.callback()
 def _setup(verbose: bool = typer.Option(False, "-v", "--verbose")):
-    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     init_db()
 
 
@@ -39,7 +40,9 @@ def discover(slug: str):
 @app.command()
 def scrape(
     slugs: list[str] = typer.Argument(..., help="category slugs, e.g. agrar-forst-bauen-79574"),
-    offer_type: str | None = typer.Option(None, help="auction | fixed_price (partial crawl; does not close missing listings)"),
+    offer_type: str | None = typer.Option(
+        None, help="auction | fixed_price (partial crawl; does not close missing listings)"
+    ),
     resume: bool = typer.Option(False, help="continue the latest failed run of each slug from where it stopped"),
 ):
     """Crawl one or more categories (including their sub-categories) and store all prices."""
@@ -54,7 +57,9 @@ def scrape(
 @app.command()
 def refresh(
     slugs: list[str] = typer.Argument(..., help="category slugs"),
-    horizon: float = typer.Option(settings.refresh_horizon, help="also re-fetch auctions ending within this many seconds"),
+    horizon: float = typer.Option(
+        settings.refresh_horizon, help="also re-fetch auctions ending within this many seconds"
+    ),
 ):
     """Fetch only listings that are new since the last run or end soon (a few requests instead of
     hundreds). Flags expired listings ended; never flags gone. Falls back to a full crawl for a
@@ -69,8 +74,12 @@ def refresh(
 @app.command()
 def closing(
     slugs: list[str] = typer.Argument(..., help="category slugs"),
-    horizon: float = typer.Option(settings.closing_horizon, help="re-fetch listings ending within this many seconds"),
-    floor: float | None = typer.Option(None, help="only listings priced at or above this many CHF [default: the category's floor, see set-floor]"),
+    horizon: float = typer.Option(
+        settings.closing_horizon, help="re-fetch listings ending within this many seconds"
+    ),
+    floor: float | None = typer.Option(
+        None, help="only listings priced at or above this many CHF [default: the category's floor, see set-floor]"
+    ),
 ):
     """Observe listings above the price floor minutes before they end (about one request per
     category), so sold / unsold outcomes and final prices come from a fresh observation."""
@@ -105,9 +114,15 @@ def set_floor(
 def watch(
     slugs: list[str],
     every: int = typer.Option(3600, help="seconds between refresh passes"),
-    full_every: int = typer.Option(86400, help="seconds between full crawls; passes in between are refreshes (0 = always full)"),
-    closing_every: int = typer.Option(600, help="seconds between closing passes for listings above each category's floor, see set-floor (0 = none)"),
-    full_at: str | None = typer.Option(None, help="HH:MM Zurich time: run the daily full crawl then instead of every FULL_EVERY seconds"),
+    full_every: int = typer.Option(
+        86400, help="seconds between full crawls; passes in between are refreshes (0 = always full)"
+    ),
+    closing_every: int = typer.Option(
+        600, help="seconds between closing passes for listings above each category's floor, see set-floor (0 = none)"
+    ),
+    full_at: str | None = typer.Option(
+        None, help="HH:MM Zurich time: run the daily full crawl then instead of every FULL_EVERY seconds"
+    ),
 ):
     """Keep the given categories current forever: a cheap refresh EVERY seconds, a full crawl
     once per FULL_EVERY seconds or daily at FULL_AT (needed to detect listings bought now or
@@ -119,7 +134,7 @@ def watch(
     try:
         config.validate()
     except ValueError as e:
-        raise typer.BadParameter(str(e))
+        raise typer.BadParameter(str(e)) from e
     Watcher(config, echo=typer.echo).run()
 
 
@@ -152,14 +167,17 @@ def article(article_id: str):
 
 @app.command()
 def enrich(
-    article_ids: list[str] = typer.Argument(..., help="ricardo article ids or full slugs, e.g. jaeger-lecoultre-memovox-gold-1331632258"),
+    article_ids: list[str] = typer.Argument(
+        ..., help="ricardo article ids or full slugs, e.g. jaeger-lecoultre-memovox-gold-1331632258"
+    ),
 ):
     """Fetch article page(s) and store the description HTML, image gallery, structured attributes
-    and offer state onto each listing row; a closed listing gets its verified outcome. Article pages sit behind a Turnstile challenge, so every id
-    costs one solve in a real Chrome (tens of seconds): a spot enrichment, not a bulk one. A rate
+    and offer state onto each listing row; a closed listing gets its verified outcome. Article
+    pages sit behind a Turnstile challenge, so every id costs one solve in a real Chrome (tens of
+    seconds): a spot enrichment, not a bulk one. A rate
     limit or challenge is retried with exponential backoff (see DATADOG_ENRICH_RETRIES). The
-    listing must already exist from a crawl; an id that was never crawled is reported and skipped,
-    because a crawl owns the rest of the row."""
+    listing must already exist from a crawl; an id that was never crawled is reported and
+    skipped, because a crawl owns the rest of the row."""
     import re
 
     from .db import Listing, get_session
@@ -179,7 +197,8 @@ def enrich(
         crawler.enrich_listing(listing_id, progress=lambda msg, aid=article_id: typer.echo(f"{aid}: {msg}"))
         with get_session() as session:
             row = session.get(Listing, listing_id)
-        summary = f"{len(row.images or [])} images, {len(row.attributes or [])} attributes, description {'yes' if row.description_html else 'no'}"
+        description = "yes" if row.description_html else "no"
+        summary = f"{len(row.images or [])} images, {len(row.attributes or [])} attributes, description {description}"
         if row.article_status:
             summary += f", offer {row.article_status} {row.remaining_quantity}/{row.initial_quantity} left"
         if row.outcome:
