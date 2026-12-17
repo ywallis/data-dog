@@ -683,3 +683,24 @@ def test_resume_enrichments_recovers_a_queued_row(tmp_db, article_html, monkeypa
     with get_session() as s:
         row = s.get(Listing, detail.id)
         assert row.enrich_state == "done" and row.enriched_at is not None and row.description_html
+
+
+def test_subtree_ids_follows_children_and_handles_a_parent_cycle(tmp_db):
+    from data_dog.api.app import _subtree_ids
+    from data_dog.db import Category, get_session
+
+    with get_session() as s:
+        # insert first, then link, because SQLite enforces the parent_id foreign key per row
+        s.add_all([Category(id=i, slug=f"cat-{i}") for i in range(1, 7)])
+        s.flush()
+        # 1 -> 2 -> 4 -> 1 is a cycle, and 1 also has child 3
+        s.get(Category, 1).parent_id = 4
+        s.get(Category, 2).parent_id = 1
+        s.get(Category, 3).parent_id = 1
+        s.get(Category, 4).parent_id = 2
+        s.get(Category, 5).parent_id = 6
+        s.get(Category, 6).parent_id = 5
+        s.flush()
+        assert _subtree_ids(s, 1) == {1, 2, 3, 4}
+        assert _subtree_ids(s, 5) == {5, 6}
+        assert _subtree_ids(s, 999) == {999}
