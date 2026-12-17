@@ -1058,3 +1058,28 @@ def test_a_page_without_breadcrumbs_still_names_its_category(tmp_db, category_ht
         with get_session() as s:
             run = s.get(ScrapeRun, run_id)
             assert (run.kind, run.status, run.category_id) == (kind, "done", 79574)
+
+
+def test_listings_sort_by_closing_time_and_by_arrival(tmp_db, category_html):
+    from data_dog.api import create_app
+    from data_dog.db import Listing, get_session
+
+    client, _ = _crawl(category_html)
+    ids = [a.id for a in client.page.articles[:4]]
+    now = datetime.now(UTC).replace(tzinfo=None)
+    with get_session() as s:
+        for i, listing_id in enumerate(ids[:3]):  # three closed at different times, the rest stay active
+            row = s.get(Listing, listing_id)
+            row.status, row.outcome, row.outcome_at = "ended", "sold", now - timedelta(hours=3 - i)
+        s.get(Listing, ids[3]).first_seen_at = now + timedelta(minutes=5)  # arrived after all others
+    api = TestClient(create_app())
+    closed = api.get("/listings", params={"status": "closed", "sort": "ended_desc"}).json()
+    assert [i["id"] for i in closed["items"]] == [ids[2], ids[1], ids[0]]
+    every = api.get("/listings", params={"status": "any", "sort": "ended_desc", "limit": 100}).json()
+    assert [i["id"] for i in every["items"][:3]] == [ids[2], ids[1], ids[0]]  # active ones come after
+    assert every["total"] == 60 and all(i["outcome_at"] is None for i in every["items"][3:])
+    arrived = api.get("/listings", params={"status": "any", "sort": "first_seen_desc", "limit": 5}).json()
+    assert arrived["items"][0]["id"] == ids[3]
+    seen = [i["first_seen_at"] for i in arrived["items"]]
+    assert seen == sorted(seen, reverse=True)
+    assert api.get("/listings", params={"sort": "ended"}).status_code == 422  # unknown names still fail

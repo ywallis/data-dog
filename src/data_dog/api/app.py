@@ -651,8 +651,15 @@ def create_app() -> FastAPI:
         ),
         seen_after: datetime | None = Query(None, description="still observed in a crawl after this time"),
         sort: Literal[
-            "price_asc", "price_desc", "ending_soon", "newest", "most_bids", "final_price_desc"
-        ] = "ending_soon",
+            "price_asc", "price_desc", "ending_soon", "newest", "most_bids", "final_price_desc",
+            "ended_desc", "first_seen_desc",
+        ] = Query(
+            "ending_soon",
+            description="newest = latest start on ricardo first; first_seen_desc = latest arrival in this "
+            "database first; ended_desc = most recently closed first (by outcome_at: the end date of an ended "
+            "listing, the last sighting of a gone one), meant for status=closed or an outcome filter, active "
+            "listings come last",
+        ),
         limit: int = Query(100, le=1000),
         offset: int = Query(0, ge=0),
     ):
@@ -707,6 +714,8 @@ def create_app() -> FastAPI:
                 "newest": Listing.start_date.desc().nulls_last(),
                 "most_bids": Listing.bids_count.desc(),
                 "final_price_desc": Listing.final_price.desc().nulls_last(),
+                "ended_desc": Listing.outcome_at.desc().nulls_last(),
+                "first_seen_desc": Listing.first_seen_at.desc(),
             }[sort]
             # One scan finds the ids of the page and counts every match (a window count), and only
             # the rows of the page are then read in full. A count query plus a sorted select of
