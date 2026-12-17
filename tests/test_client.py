@@ -390,3 +390,55 @@ def test_solve_sets_user_agent_and_navigates_the_same_tab(monkeypatch):
     assert browser.tab.language == "de-CH,de;q=0.9,en;q=0.5"
     assert len(browser.tab.navigated) == 1  # same tab, not a second browser.get() tab
     assert not browser.got and browser.stopped
+
+
+class _HungTab:
+    async def evaluate(self, _js):
+        import asyncio
+
+        await asyncio.sleep(3600)  # a Chrome that is alive but never answers
+
+
+class _HungBrowser:
+    def __init__(self, profile):
+        import subprocess
+        import sys
+        import types
+
+        self.main_tab = _HungTab()
+        self.stop_called = False
+        self._process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        self.config = types.SimpleNamespace(uses_custom_data_dir=False, user_data_dir=str(profile))
+
+    async def stop(self):
+        import asyncio
+
+        self.stop_called = True
+        await asyncio.sleep(3600)  # and does not shut down either
+
+
+def test_a_hung_browser_fails_the_solve_instead_of_blocking_forever(monkeypatch, tmp_path):
+    import asyncio
+    import time
+    import types
+
+    import pytest
+
+    from data_dog.ricardo import clearance
+
+    monkeypatch.setattr(clearance, "_SETUP_ALLOWANCE", 0.05)
+    monkeypatch.setattr(clearance, "_STOP_TIMEOUT", 0.05)
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    browser = _HungBrowser(profile)
+
+    async def start(headless):
+        return browser
+
+    t0 = time.monotonic()
+    with pytest.raises(clearance.ClearanceError, match="did not answer"):
+        asyncio.run(clearance._solve(types.SimpleNamespace(start=start), "https://example.invalid/", 0.05))
+    assert time.monotonic() - t0 < 5
+    assert browser.stop_called
+    assert browser._process.poll() is not None  # killed, not left behind
+    assert not profile.exists()
