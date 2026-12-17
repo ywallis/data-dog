@@ -8,7 +8,8 @@ from typer.testing import CliRunner
 from data_dog import cli, ricardo, scraper
 from data_dog.cli import app
 from data_dog.config import settings
-from data_dog.db import Base, Category, Listing, get_session
+from data_dog.db import Base, Category, Listing, get_engine, get_session
+from data_dog.db.session import reset_engine
 from data_dog.scraper import watch as watch_module
 from data_dog.scraper.watch import last_full_slot
 
@@ -178,7 +179,8 @@ def test_sync_categories_uses_crawler_and_prints_registered_count(tmp_db, monkey
     assert result.exit_code == 0
     assert crawlers[0].calls == [("sync_categories_from_sitemap",)]
     assert "fetching sitemaps" in result.output
-    assert "registered 1700 categories in sqlite:///" in result.output
+    url = get_engine().url.render_as_string(hide_password=True)
+    assert f"registered 1700 categories in {url}" in result.output
 
 
 def test_discover_passes_slug(tmp_db, monkeypatch):
@@ -412,8 +414,12 @@ def test_enrich_skips_missing_rows_and_summarizes_enriched_rows(tmp_db, monkeypa
     assert "456: done (0 images, 0 attributes, description no)" in result.output
 
 
-def test_copy_sqlite_refuses_sqlite_target(tmp_db):
-    result = runner.invoke(app, ["copy-sqlite", str(tmp_db)])
+def test_copy_sqlite_refuses_sqlite_target(tmp_db, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "database_url", None)
+    monkeypatch.setattr(settings, "db_path", tmp_path / "target.db")
+    reset_engine()
+
+    result = runner.invoke(app, ["copy-sqlite", str(tmp_path / "source.db")])
 
     assert result.exit_code == 1
     assert "the target is SQLite: set DATADOG_DATABASE_URL first" in result.output
