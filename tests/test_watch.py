@@ -36,6 +36,15 @@ class FakeCrawler:
     def closing_pass(self, slug, horizon=None):
         return self._do("closing", slug)
 
+    def sweep_category(self, slug):
+        self._do("sweep", slug)
+        for _ in range(self.sweep_pages):
+            self.between_pages()
+        return len(self.calls)
+
+    sweep_pages = 0
+    between_pages = None
+
 
 def run_ticks(watcher: Watcher, ticks: int) -> None:
     """Run the loop in a thread and stop it once it has started sleeping ``ticks`` times."""
@@ -60,6 +69,55 @@ def test_first_tick_crawls_unknown_categories_then_closing_passes(tmp_db):
     assert crawler.resume == (True, 6 * 3600)  # a failed full crawl goes on, if it is recent
     assert w.last["a-1"].action in ("full", "closing") and w.last["a-1"].error is None
     assert w.activity == "stopped"
+
+
+def _done_run(slug, kind, hours_ago):
+    from data_dog.db import Category, ScrapeRun, get_session
+    from data_dog.scraper.crawler import utcnow
+
+    cid = int(slug.rsplit("-", 1)[-1])
+    with get_session() as s:
+        if s.get(Category, cid) is None:
+            s.add(Category(id=cid, slug=slug))
+        s.add(ScrapeRun(slug=slug, category_id=cid, kind=kind, status="done",
+                        started_at=utcnow() - timedelta(hours=hours_ago)))
+
+
+def test_a_sweep_follows_the_refresh_when_the_last_one_is_old(tmp_db, monkeypatch):
+    from data_dog import config
+
+    monkeypatch.setattr(config.settings, "price_sweep_every", 6 * 3600.0)
+    _done_run("a-1", "full", 7)  # its last full crawl is older than the sweep interval
+    _done_run("b-2", "full", 7)
+    _done_run("b-2", "sweep", 1)  # swept an hour ago
+    crawler = FakeCrawler()
+    crawler.sweep_pages = 3
+    w = Watcher(WatchConfig(slugs=["a-1", "b-2"], every=3600, full_every=86400, closing_every=600),
+                crawler=crawler)
+    w._last_closing = float("-inf")
+    monkeypatch.setattr(w, "_sweep", lambda slug: (setattr(crawler, "between_pages", w._closing_between_pages),
+                                                   crawler.sweep_category(slug))[1])
+    run_ticks(w, 1)
+    # closing passes of every category ran once between the pages of the sweep, not once a page
+    assert crawler.calls == [
+        ("refresh", "a-1"), ("sweep", "a-1"), ("closing", "a-1"), ("closing", "b-2"), ("refresh", "b-2"),
+    ]
+    assert w.last["a-1"].action == "sweep"
+
+
+def test_no_sweep_when_sweeps_are_off_or_closing_passes_are_recent(tmp_db, monkeypatch):
+    from data_dog import config
+
+    _done_run("a-1", "full", 7)
+    crawler = FakeCrawler()
+    crawler.sweep_pages = 3
+    w = Watcher(WatchConfig(slugs=["a-1"], every=3600, full_every=86400, closing_every=600), crawler=crawler)
+    monkeypatch.setattr(config.settings, "price_sweep_every", 0.0)
+    assert not w.sweep_is_due("a-1")
+    monkeypatch.setattr(config.settings, "price_sweep_every", 6 * 3600.0)
+    assert w.sweep_is_due("a-1") and not w.sweep_is_due("never-crawled-9")
+    assert w._sweep("a-1") and crawler.between_pages is None
+    assert crawler.calls == [("sweep", "a-1")]  # the sweep took less than closing_every: no closing pass
 
 
 def test_a_failing_category_does_not_stop_the_others(tmp_db):

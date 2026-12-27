@@ -210,6 +210,7 @@
         <div class="modes" role="radiogroup" aria-label="Mode">
           <label><input type="radio" name="mode" value="refresh" checked><b>refresh</b>new + ending soon, ~5-10 requests</label>
           <label><input type="radio" name="mode" value="closing"><b>closing</b>above the floor, ending in 15 min, ~1 request</label>
+          <label><input type="radio" name="mode" value="sweep"><b>sweep</b>everything above the floor, catches price changes</label>
           <label><input type="radio" name="mode" value="full"><b>full</b>every listing, hundreds of requests, detects gone</label>
         </div>
         <div><button class="primary" type="submit" id="start">Start</button></div>
@@ -251,6 +252,7 @@
           <button type="button" data-kind="full" aria-pressed="false">full</button>
           <button type="button" data-kind="refresh" aria-pressed="false">refresh</button>
           <button type="button" data-kind="closing" aria-pressed="false">closing</button>
+          <button type="button" data-kind="sweep" aria-pressed="false">sweep</button>
         </span>
       </span>
     </h2>
@@ -482,7 +484,7 @@ $("quick").addEventListener("click", (e) => {
 
 // ------------------------------------------------------------------ watch loop
 
-const ACTIVITY = { "waiting for lock": "queued", full: "running", refresh: "running", closing: "running", sleeping: "done", idle: "done", stopping: "queued", stopped: "" };
+const ACTIVITY = { "waiting for lock": "queued", full: "running", refresh: "running", sweep: "running", closing: "running", sleeping: "done", idle: "done", stopping: "queued", stopped: "" };
 
 function every(sec) { return sec % 3600 === 0 ? `${sec / 3600} h` : `${Math.round(sec / 60)} min`; }
 

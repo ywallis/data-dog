@@ -231,6 +231,8 @@ def _run_crawl(job: JobOut) -> None:
                 Crawler().refresh_category(job.slug)
             elif job.mode == "closing":
                 Crawler().closing_pass(job.slug)
+            elif job.mode == "sweep":
+                Crawler().sweep_category(job.slug)
             else:
                 Crawler().crawl_category(job.slug)
             job.state = "done"
@@ -815,10 +817,11 @@ def create_app() -> FastAPI:
     @app.post("/scrape/{slug}", status_code=202)
     def trigger_scrape(
         slug: str,
-        mode: Literal["full", "refresh", "closing"] = Query(
+        mode: Literal["full", "refresh", "closing", "sweep"] = Query(
             "full",
             description="full: every listing (slow, detects gone); refresh: new + ending-soon only (a few requests); "
-            "closing: listings above the price floor ending within minutes (about one request)",
+            "closing: listings above the price floor ending within minutes (about one request); "
+            "sweep: every listing above the price floor (one request per 60 listings, catches price changes)",
         ),
     ):
         """Queue a crawl of a category slug, e.g. ``agrar-forst-bauen-79574``. Crawls run one at a
@@ -926,7 +929,7 @@ def create_app() -> FastAPI:
     def list_runs(
         limit: int = Query(50, le=500),
         status: Literal["running", "done", "failed"] | None = None,
-        kind: Literal["full", "refresh", "closing"] | None = None,
+        kind: Literal["full", "refresh", "closing", "sweep"] | None = None,
     ):
         with get_session() as s:
             stmt = select(ScrapeRun)

@@ -29,6 +29,14 @@ def article_html() -> str:
         return f.read()
 
 
+@pytest.fixture(scope="session")
+def sold_early_article_html() -> str:
+    """An auction (start price 3500 CHF, end date 2026-12-27) that the seller sold for 3000 CHF
+    to its one bidder on 2026-12-26, in the RSC page format (2026-12-27)."""
+    with gzip.open(FIXTURES / "rolex-milgauss-sold-early.article.html.gz", "rt", encoding="utf-8") as f:
+        return f.read()
+
+
 @pytest.fixture()
 def tmp_db(tmp_path, monkeypatch):
     from sqlalchemy import text

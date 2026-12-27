@@ -72,6 +72,22 @@ def refresh(
 
 
 @app.command()
+def sweep(
+    slugs: list[str] = typer.Argument(..., help="category slugs"),
+    floor: float | None = typer.Option(
+        None, help="only listings priced at or above this many CHF [default: the category's floor, see set-floor]"
+    ),
+):
+    """Re-fetch every listing above the price floor (one request per 60 listings), so a price
+    that a seller changed in the middle of a listing's life is stored. Never flags gone."""
+    from .scraper import Crawler
+
+    crawler = Crawler(progress=typer.echo)
+    for slug in slugs:
+        crawler.sweep_category(slug, floor=floor)
+
+
+@app.command()
 def closing(
     slugs: list[str] = typer.Argument(..., help="category slugs"),
     horizon: float = typer.Option(

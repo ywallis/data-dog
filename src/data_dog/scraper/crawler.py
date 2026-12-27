@@ -30,6 +30,11 @@ passes ``refresh_category`` fetches only what can have changed:
 
 Only ``gone`` (bought now or withdrawn early) still needs a full pass, so run one daily.
 
+A refresh does not see a listing between its first hours and its last two, so a seller who
+lowers a price in between is seen by the next full crawl only. ``sweep_category`` closes that
+gap for the listings that matter: every listing at or above the category's price floor, every
+``price_sweep_every`` seconds.
+
 Outcomes. ricardo's article pages sit behind a Cloudflare managed challenge (captcha) that the
 category pages do not have, so each one costs a browser solve. A closing outcome is therefore
 first derived from the last search-result observation before it closed (``outcome_source``
@@ -43,13 +48,17 @@ are invisible unless the listing was observed shortly before its end, which is w
 minutes; below the floor the hourly refresh observation is all there is.
 
 Verification. "Vanished early with a buy-now option" is a purchase or a withdrawal, and only the
-article page tells which. A full crawl that flags such a listing ``gone`` and finds it priced at
+article page tells which. An auction that vanished early was withdrawn, or the seller sold it to
+a bidder before its end, possibly after lowering the start price; the page gives the bid it sold
+at. A full crawl that flags such a listing ``gone`` and finds it priced at
 ``verify_price_floor`` or more queues an enrichment with reason ``verify``; the API's sweep runs
 them one at a time, spaced by ``verify_interval``. ``store_article_detail`` then replaces the
 inferred outcome with the page's (``outcome_source`` ``verified``): ``DELETED`` is ``withdrawn``,
 ``BANISHED`` is ``banned``, ``CLOSED`` with units sold is ``sold`` and with none is
 ``withdrawn`` (gone) or ``unsold`` (ended), and ``outcome_at`` becomes the moment the offer
-closed. The same applies to any closed listing enriched by hand, ended auctions included.
+closed. A sold auction takes the page's last bid as its final price, and that bid is added to
+the price history when no crawl saw it. The same applies to any closed listing enriched by
+hand, ended auctions included.
 """
 
 from __future__ import annotations
@@ -125,14 +134,15 @@ def _gone_values() -> dict:
 
 
 def apply_verified_outcome(row: Listing, status: str | None, sold_quantity: int | None,
-                           closed_at: datetime | None = None) -> bool:
-    """Replace a closed listing's inferred outcome with what its article page says (``status``
-    and ``sold_quantity`` from the offer). An active listing keeps no outcome. ``closed_at``
-    becomes ``outcome_at`` when given. Returns whether the outcome was set.
+                           closed_at: datetime | None = None, last_bid: float | None = None) -> bool:
+    """Replace a closed listing's inferred outcome with what its article page says (``status``,
+    ``sold_quantity`` and ``last_bid`` from the offer). An active listing keeps no outcome.
+    ``closed_at`` becomes ``outcome_at`` when given. Returns whether the outcome was set.
 
-    The final price of a sale is the buy-now price, except for an ended auction: it sold at its
-    last bid, and the page does not give that in a known unit, so the last bid seen stays (or
-    none, when the crawler never saw a bid)."""
+    An auction sold at the page's ``last_bid``, also when it closed before its end date: a seller
+    can lower the start price and sell to the first bidder, below every price a crawl saw.
+    Without ``last_bid`` (a stored offer state has none) an ended auction keeps the last bid
+    seen, or no price when the crawler never saw a bid. Any other sale is at the buy-now price."""
     if row.status not in ("ended", "gone"):
         return False
     if status == "DELETED":
@@ -142,6 +152,8 @@ def apply_verified_outcome(row: Listing, status: str | None, sold_quantity: int 
     elif status == "CLOSED" and sold_quantity is not None:
         if sold_quantity == 0:
             outcome, price = ("withdrawn" if row.status == "gone" else "unsold"), None
+        elif row.has_auction and last_bid:
+            outcome, price = "sold", last_bid
         elif row.status == "ended" and row.has_auction:
             outcome, price = "sold", (row.final_price if row.outcome == "sold" else None)
         else:
@@ -180,6 +192,9 @@ class Crawler:
         # runs that wait while a child category is crawled; a page stored for the child is their
         # heartbeat too, else a parent looks stale (and resumable) after stale_run_after seconds
         self._waiting_runs: list[int] = []
+        # called after each stored page of a paginated query; the watch loop uses it to run
+        # closing passes while a long price sweep is under way
+        self.between_pages: Callable[[], None] | None = None
 
     # -- categories --------------------------------------------------------------------------
     def upsert_categories(
@@ -337,9 +352,27 @@ class Crawler:
         row.article_status = detail.status
         row.initial_quantity = detail.initial_quantity
         row.remaining_quantity = detail.remaining_quantity
-        apply_verified_outcome(row, detail.status, detail.sold_quantity, detail.closed_at)
+        applied = apply_verified_outcome(
+            row, detail.status, detail.sold_quantity, detail.closed_at, detail.last_bid
+        )
+        if applied and row.outcome == "sold" and row.has_auction and detail.last_bid:
+            self._record_final_bid(session, row, detail.last_bid, detail.bids_count)
         self.set_enrich_state(session, detail.id, "done")
         return True
+
+    @staticmethod
+    def _record_final_bid(session: Session, row: Listing, last_bid: float, bids_count: int | None) -> None:
+        """Put the bid a closed auction sold at on its row and in its price history, when no
+        crawl saw it. A reader of the history then sees the last price move too."""
+        bids = bids_count if bids_count is not None else row.bids_count
+        if row.bid_price == last_bid and row.bids_count == bids:
+            return
+        row.bid_price = row.current_price = last_bid
+        row.bids_count = bids
+        session.add(PriceObservation(
+            listing_id=row.id, observed_at=utcnow(), bid_price=last_bid,
+            buy_now_price=row.buy_now_price, bids_count=bids, run_id=None,
+        ))
 
     def set_enrich_state(self, session: Session, listing_id: str, state: str, error: str | None = None,
                          retry_at: datetime | None = None, reason: str | None = None) -> bool:
@@ -493,6 +526,8 @@ class Crawler:
                 self.progress(f"{slug_label}: page {n}/{max_pages} ({len(page.articles)} items)")
             if not page.articles or n >= max_pages:
                 return
+            if self.between_pages is not None:
+                self.between_pages()
             n += 1
             page = self.client.fetch_category_page(slug, n, **params)
 
@@ -587,13 +622,17 @@ class Crawler:
     @staticmethod
     def _verification_candidates(session: Session, going: tuple) -> list[str]:
         """Listings about to be flagged ``gone`` whose article page is worth a fetch: a buy-now
-        option at ``verify_price_floor`` or more, and no enrichment already queued for them."""
+        option or an auction at ``verify_price_floor`` or more, and no enrichment already queued
+        for them. The auction can have sold early, at a bid no crawl saw."""
         if not settings.verify:
             return []
+        floor = settings.verify_price_floor
         return list(session.scalars(select(Listing.id).where(
             *going,
-            Listing.has_buy_now.is_(True),
-            Listing.buy_now_price >= settings.verify_price_floor,
+            or_(
+                and_(Listing.has_buy_now.is_(True), Listing.buy_now_price >= floor),
+                and_(Listing.has_auction.is_(True), Listing.bid_price >= floor),
+            ),
             or_(Listing.enrich_state.is_(None), Listing.enrich_state != "queued"),
         )))
 
@@ -828,6 +867,54 @@ class Crawler:
                 run.finished_at = utcnow()
                 self.progress(
                     f"{slug}: refresh done. pages={run.pages_fetched} seen={run.items_seen} new={run.items_new} "
+                    f"changed={run.items_changed} ended={run.items_closed}"
+                )
+        except BaseException as e:  # Ctrl-C too, or the row says "running" forever
+            self._fail_run(run_id, e)
+            raise
+        return run_id
+
+    # -- price sweep -----------------------------------------------------------------------------
+    def sweep_category(self, slug: str, floor: float | None = None) -> int:
+        """Re-fetch every listing of ``slug`` priced at or above ``floor`` CHF, whatever its end
+        date, so a price change in the middle of a listing's life (a seller who lowers the start
+        or buy-now price) is stored within hours and not at the next full crawl. Also flags
+        expired listings ``ended``. Never flags ``gone``: a listing that is missing here may only
+        have dropped below the floor, and that drop is seen by the next full crawl. Without
+        ``floor`` the category's own floor applies, else the global one. Returns the scrape run id."""
+        if floor is None:
+            floor = self.category_floor(slug)
+        sort = {"sort": settings.crawl_sort}
+        params = {**sort, "range_filters.price.min": _fmt_price(floor)}
+        first = self.client.fetch_category_page(slug, 1, **params)
+        cid = first.category_id
+        with get_session() as session:
+            run = ScrapeRun(
+                slug=slug,
+                started_at=utcnow(),
+                kind="sweep",
+                category_id=cid,
+                reported_total=first.total_articles_count,
+                params=urlencode(sorted(params.items())),
+            )
+            session.add(run)
+            session.flush()
+            run_id = run.id
+        try:
+            label = f" [sweep >={params['range_filters.price.min']} CHF]"
+            self.progress(f"{slug}{label}: {first.total_articles_count} items reported")
+            if first.total_articles_count <= settings.max_items_per_query:
+                self._paginate(slug, first, run_id, label=label, **params)
+            else:  # too deep for stable pagination: price slices from the floor up
+                self._crawl_slices(slug, run_id, floor, settings.price_ceiling, sort)
+            with get_session() as session:
+                run = session.get(ScrapeRun, run_id)
+                if cid is not None:
+                    run.items_closed = self.close_expired(session, subtree_ids(session, cid))
+                run.status = "done"
+                run.finished_at = utcnow()
+                self.progress(
+                    f"{slug}: sweep done. pages={run.pages_fetched} seen={run.items_seen} new={run.items_new} "
                     f"changed={run.items_changed} ended={run.items_closed}"
                 )
         except BaseException as e:  # Ctrl-C too, or the row says "running" forever

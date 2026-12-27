@@ -3,6 +3,9 @@
 Every ``every`` seconds a cheap refresh, a full crawl once per ``full_every`` seconds or daily at
 ``full_at`` (Zurich time; needed to detect listings bought now or withdrawn), and in between a
 closing pass every ``closing_every`` seconds for listings above each category's price floor.
+After a refresh a price sweep of those listings follows when the last one, or the last full
+crawl, started more than ``settings.price_sweep_every`` seconds ago; closing passes go on
+between its pages.
 A rate limit with a long ``Retry-After`` ends the tick: the loop sleeps that long and then runs
 the pass for the categories that did not have it yet.
 
@@ -67,7 +70,7 @@ class WatchConfig:
 class SlugResult:
     """What the loop last did for one category."""
 
-    action: str  # full | refresh | closing
+    action: str  # full | refresh | sweep | closing
     started_at: datetime
     finished_at: datetime
     run_id: int | None
@@ -99,6 +102,7 @@ class Watcher:
     _stopping: bool = False
     _pass_now: bool = False
     _wake: threading.Event = field(default_factory=threading.Event)
+    _last_closing: float = 0.0  # monotonic time of the last closing passes inside a sweep
 
     def __post_init__(self) -> None:
         self.crawler = self.crawler or Crawler()
@@ -150,6 +154,44 @@ class Watcher:
             return last is None or last < last_full_slot(cfg.full_at, utcnow())
         return last is None or last < utcnow() - timedelta(seconds=cfg.full_every)
 
+    def sweep_is_due(self, slug: str) -> bool:
+        """Whether no full crawl or sweep of ``slug`` started within ``price_sweep_every``
+        seconds. Never for a category without a run: its full crawl comes first."""
+        every = settings.price_sweep_every
+        if every <= 0:
+            return False
+        with get_session() as session:
+            cat = session.scalars(select(Category).where(Category.slug == slug)).first()
+            if cat is None:
+                return False
+            last = session.scalars(
+                select(ScrapeRun.started_at)
+                .where(ScrapeRun.category_id == cat.id, ScrapeRun.status == "done",
+                       ScrapeRun.kind.in_(("full", "sweep")))
+                .order_by(ScrapeRun.started_at.desc())
+                .limit(1)
+            ).first()
+        return last is not None and last < utcnow() - timedelta(seconds=every)
+
+    def _sweep(self, slug: str) -> int:
+        """A price sweep takes minutes, and an auction that ends meanwhile gets its final price
+        from its last observation. So the closing passes of every category go on between the
+        pages of the sweep, at their usual interval."""
+        self._last_closing = time.monotonic()
+        self.crawler.between_pages = self._closing_between_pages
+        try:
+            return self.crawler.sweep_category(slug)
+        finally:
+            self.crawler.between_pages = None
+
+    def _closing_between_pages(self) -> None:
+        cfg = self.config
+        if cfg.closing_every <= 0 or time.monotonic() - self._last_closing < cfg.closing_every:
+            return
+        self._last_closing = time.monotonic()
+        for slug in cfg.slugs:
+            self.crawler.closing_pass(slug, horizon=self._closing_horizon())
+
     def _pass(self, slug: str, action: str) -> None:
         """One crawl of ``slug``; raises what the crawler raises."""
         hold = self.lock or contextlib.nullcontext()
@@ -166,6 +208,8 @@ class Watcher:
                     run_id = self.crawler.crawl_category(slug, resume=True, resume_max_age=self._resume_max_age())
                 elif action == "refresh":
                     run_id = self.crawler.refresh_category(slug)
+                elif action == "sweep":
+                    run_id = self._sweep(slug)
                 else:
                     run_id = self.crawler.closing_pass(slug, horizon=self._closing_horizon())
             except Exception as e:
@@ -215,6 +259,8 @@ class Watcher:
                             self._pass(slug, "full")
                         elif pass_due:
                             self._pass(slug, "refresh")
+                            if self.sweep_is_due(slug):
+                                self._pass(slug, "sweep")
                         elif cfg.closing_every > 0:
                             self._pass(slug, "closing")
                     except WatchStopped:

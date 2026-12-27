@@ -17,7 +17,7 @@ def _crawl_again(client):
     Crawler(client=client, progress=lambda m: None).crawl_category("agrar-forst-bauen-79574")
 
 
-def test_crawl_queues_verification_only_for_expensive_vanished_buy_now(tmp_db, category_html):
+def test_crawl_queues_verification_only_for_expensive_vanished_listings(tmp_db, category_html):
     from data_dog.db import Listing, get_session
 
     client, _ = _crawl(category_html)
@@ -32,8 +32,11 @@ def test_crawl_queues_verification_only_for_expensive_vanished_buy_now(tmp_db, c
     pulled = arts[2].model_copy(
         update={"has_auction": True, "has_buy_now": False, "bid_price": 2000.0, "end_date": future}
     )
-    rest = [a for a in client.page.articles if a.id not in {dear.id, cheap.id, pulled.id}]
-    client.page = client.page.model_copy(update={"articles": [dear, cheap, pulled, *rest]})
+    low = arts[3].model_copy(
+        update={"has_auction": True, "has_buy_now": False, "bid_price": 300.0, "end_date": future}
+    )
+    rest = [a for a in client.page.articles if a.id not in {dear.id, cheap.id, pulled.id, low.id}]
+    client.page = client.page.model_copy(update={"articles": [dear, cheap, pulled, low, *rest]})
     _crawl_again(client)
     client.page = client.page.model_copy(update={"articles": rest})
     _crawl_again(client)
@@ -41,11 +44,13 @@ def test_crawl_queues_verification_only_for_expensive_vanished_buy_now(tmp_db, c
         assert s.get(Listing, dear.id).enrich_state is None  # one miss is not proof
     _crawl_again(client)
     with get_session() as s:
-        d, c, p = (s.get(Listing, a.id) for a in (dear, cheap, pulled))
+        d, c, p, lo = (s.get(Listing, a.id) for a in (dear, cheap, pulled, low))
         assert (d.status, d.outcome, d.outcome_source) == ("gone", "sold", "inferred")
         assert (d.enrich_state, d.enrich_reason) == ("queued", "verify")
         assert c.status == "gone" and c.enrich_state is None  # below verify_price_floor
-        assert p.outcome == "withdrawn" and p.enrich_state is None  # no buy-now option: nothing to ask
+        # an auction that vanished early is inferred withdrawn, but the seller may have sold it
+        assert p.outcome == "withdrawn" and (p.enrich_state, p.enrich_reason) == ("queued", "verify")
+        assert lo.outcome == "withdrawn" and lo.enrich_state is None  # below verify_price_floor
     # it comes back (a crawl had missed it twice): the verification is dropped with the outcome
     client.page = client.page.model_copy(update={"articles": [dear, *rest]})
     _crawl_again(client)
@@ -155,6 +160,47 @@ def test_page_turns_an_unsold_auction_into_a_sale_without_a_known_price(tmp_db, 
     _closed_row(detail.id, status="ended", has_auction=True, bids=0, outcome="unsold", final_price=None)
     row = _store(detail)
     assert (row.outcome, row.final_price, row.outcome_source) == ("sold", None, "verified")
+
+
+def test_page_gives_the_price_of_an_auction_sold_early_below_its_start_price(tmp_db, sold_early_article_html):
+    from sqlalchemy import select
+
+    from data_dog.db import Listing, PriceObservation, get_session
+    from data_dog.ricardo import parse_article_html
+
+    detail = parse_article_html(sold_early_article_html)
+    assert (detail.status, detail.offer_type, detail.sold_quantity) == ("CLOSED", "auction", 1)
+    assert (detail.last_bid, detail.bids_count) == (3000.0, 1)  # the page gives Rappen
+    # last seen with a start price of 3500 CHF and no bid, then gone a day before its end date
+    _closed_row(detail.id, has_auction=True, bids=0, outcome="withdrawn", final_price=None)
+    with get_session() as s:
+        r = s.get(Listing, detail.id)
+        r.has_buy_now, r.buy_now_price, r.bid_price, r.current_price = False, None, 3500.0, 3500.0
+    row = _store(detail)
+    assert (row.outcome, row.final_price, row.outcome_source) == ("sold", 3000.0, "verified")
+    assert row.outcome_at == datetime(2026, 12, 26, 17, 59)
+    assert (row.bid_price, row.current_price, row.bids_count) == (3000.0, 3000.0, 1)
+    _store(detail)  # a second fetch of the same page adds nothing to the history
+    with get_session() as s:
+        seen = s.scalars(select(PriceObservation).where(PriceObservation.listing_id == detail.id)).all()
+        assert [(o.bid_price, o.bids_count, o.run_id) for o in seen] == [(3000.0, 1, None)]
+
+
+def test_page_gives_the_last_bid_of_an_ended_auction(tmp_db, sold_early_article_html):
+    from data_dog.ricardo import parse_article_html
+
+    # the last observation was a bid of 2800 CHF; a later bid made the price
+    detail = parse_article_html(sold_early_article_html)
+    _closed_row(detail.id, status="ended", has_auction=True, bids=1, final_price=2800.0)
+    row = _store(detail)
+    assert (row.outcome, row.final_price, row.outcome_source) == ("sold", 3000.0, "verified")
+
+
+def test_page_without_a_bid_has_no_last_bid(article_html, sold_article_html):
+    from data_dog.ricardo import parse_article_html
+
+    assert parse_article_html(article_html).last_bid is None  # a running auction without bids
+    assert parse_article_html(sold_article_html).last_bid is None  # a fixed-price sale
 
 
 def test_page_sets_no_outcome_on_an_active_listing(tmp_db, sold_article_html):

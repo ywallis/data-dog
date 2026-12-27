@@ -159,6 +159,13 @@ def _int_or_none(x: Any) -> int | None:
     return x if isinstance(x, int) and not isinstance(x, bool) else None
 
 
+def _chf_from_rappen(x: Any) -> float | None:
+    """The offer of an article page gives auction amounts in Rappen (``start_price: 350000`` is
+    3500 CHF), and 0 where there is none."""
+    n = _int_or_none(x)
+    return n / 100 if n else None
+
+
 def parse_article_html(html: str) -> ArticleDetail:
     """Pull the persistable parts of an article page out of its article object."""
     article = _page_article(html)
@@ -177,4 +184,6 @@ def parse_article_html(html: str) -> ArticleDetail:
         initial_quantity=_int_or_none(offer.get("initial_quantity")),
         remaining_quantity=_int_or_none(offer.get("remaining_quantity")),
         closed_at=offer.get("end_date") if isinstance(offer.get("end_date"), str) else None,
+        bids_count=_int_or_none(offer.get("bids_count")),
+        last_bid=_chf_from_rappen(offer.get("last_bid")),
     )

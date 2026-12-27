@@ -79,6 +79,44 @@ def test_crawl_persists_listings_and_observations(tmp_db, category_html):
         assert s.scalar(select(func.count()).select_from(PriceObservation)) == 60
 
 
+def test_sweep_stores_a_price_drop_above_the_floor_and_closes_nothing(tmp_db, category_html, monkeypatch):
+    from sqlalchemy import select
+
+    from data_dog import config
+    from data_dog.db import Listing, PriceObservation, ScrapeRun, get_session
+
+    client, _ = _crawl(category_html)
+    priced = sorted((a for a in client.page.articles if a.current_price), key=lambda a: a.current_price)
+    dear, floor = priced[-1], priced[len(priced) // 2].current_price
+    field = "bid_price" if dear.has_auction and dear.bid_price is not None else "buy_now_price"
+    dropped = dear.model_copy(update={field: round(dear.current_price * 0.9, 2)})
+    assert dropped.current_price > floor
+    client.page = client.page.model_copy(
+        update={"articles": [dropped if a.id == dear.id else a for a in client.page.articles]}
+    )
+    crawler = Crawler(client=client, progress=lambda m: None)
+    pages: list[int] = []
+    crawler.between_pages = lambda: pages.append(1)
+    for limit in (6000, 3):  # one query, then price slices from the floor up
+        monkeypatch.setattr(config.settings, "max_items_per_query", limit)
+        run_id = crawler.sweep_category("agrar-forst-bauen-79574", floor=floor)
+        assert float(client.last_params["range_filters.price.min"]) >= floor
+        with get_session() as s:
+            run = s.get(ScrapeRun, run_id)
+            assert (run.kind, run.status) == ("sweep", "done")
+            assert 0 < run.items_seen < 60 and run.items_closed == 0
+            assert s.get(Listing, dear.id).current_price == dropped.current_price
+            prices = s.scalars(
+                select(getattr(PriceObservation, field))
+                .where(PriceObservation.listing_id == dear.id).order_by(PriceObservation.id)
+            ).all()
+            assert prices == [dear.current_price, dropped.current_price]
+            # the listings below the floor were not fetched, and none of them counts as missed
+            assert s.scalar(select(Listing.id).where(Listing.status != "active").limit(1)) is None
+            assert s.scalar(select(Listing.id).where(Listing.missed_runs > 0).limit(1)) is None
+    assert pages  # the hook ran between the pages of a query
+
+
 def test_large_category_is_split_into_price_slices(tmp_db, category_html, monkeypatch):
     from sqlalchemy import func, select
 

@@ -77,6 +77,12 @@ class Settings(BaseSettings):
     # clearance solve, see ricardo/clearance.py), so this is the only way to get near-final
     # prices at scale; the pass costs about one request per category per run.
     outcome_price_floor: float = 500.0
+    # Price sweep: the watch loop re-fetches every listing at or above its category's price floor
+    # when no full crawl or sweep of the category started within this many seconds. A refresh
+    # sees a listing in its first hours and its last two only, so a price that a seller lowers in
+    # between is otherwise stored by the next full crawl, up to a day later. A sweep costs one
+    # request per 60 listings above the floor (about 270 for 16'000 watches). 0 = no sweeps.
+    price_sweep_every: float = 6 * 3600
     closing_horizon: float = 15 * 60
     # Article pages need a Cloudflare Turnstile solve in a real Chrome (see ricardo/clearance.py);
     # give up when neither a cf_clearance cookie nor the rendered article shows up within this
@@ -93,9 +99,10 @@ class Settings(BaseSettings):
     # retry) this often, in seconds.
     enrich_poll: float = 30.0
     # Verification. A listing with a buy-now option that vanishes before its end date was either
-    # bought or withdrawn, and the search results cannot tell which. A full crawl therefore queues
-    # an article-page fetch (reason "verify") for each such listing priced at or above
-    # verify_price_floor CHF; the page says CLOSED with units sold, or DELETED. The API process
+    # bought or withdrawn, and an auction that does was withdrawn or sold early to a bidder; the
+    # search results cannot tell which. A full crawl therefore queues an article-page fetch
+    # (reason "verify") for each such listing priced at or above verify_price_floor CHF; the page
+    # says CLOSED with units sold and the last bid, or DELETED. The API process
     # starts at most one verification per verify_interval seconds, never while a manual
     # enrichment waits, newest closure first. One that has not run verify_max_age seconds after
     # the listing vanished is given up (failed), so the queue cannot grow without end.
