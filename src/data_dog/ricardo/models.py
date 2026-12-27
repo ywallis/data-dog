@@ -94,7 +94,10 @@ class ArticleDetail(BaseModel):
     ``PUBLISHED`` while it runs, ``CLOSED`` once it ended or sold out, ``DELETED`` when the seller
     withdrew it, ``BANISHED`` when ricardo removed it for breaching its terms of service.
     ``initial_quantity - remaining_quantity`` units were sold, and ``closed_at`` (the offer's end
-    date) moves to the moment the listing closed early."""
+    date) moves to the moment the listing closed early. For an auction ``last_bid`` is the highest
+    bid in CHF (None without a bid) and ``bids_count`` the number of bids: the price it sold at
+    once it is closed. A seller can lower the start price and sell early, so ``last_bid`` can be
+    below every price a crawl saw."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -107,6 +110,8 @@ class ArticleDetail(BaseModel):
     initial_quantity: int | None = None
     remaining_quantity: int | None = None
     closed_at: datetime | None = None
+    bids_count: int | None = None
+    last_bid: float | None = None
 
     @property
     def sold_quantity(self) -> int | None:

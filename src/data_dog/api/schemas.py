@@ -145,7 +145,7 @@ class RunOut(BaseModel):
     slug: str
     category_id: int | None
     status: str
-    kind: str  # full | refresh | closing
+    kind: str  # full | refresh | closing | sweep
     started_at: datetime
     finished_at: datetime | None
     # last stored page; None until the first one
@@ -221,7 +221,7 @@ class WatchIn(BaseModel):
 
 class WatchSlugOut(BaseModel):
     slug: str
-    action: str  # full | refresh | closing
+    action: str  # full | refresh | sweep | closing
     started_at: datetime
     finished_at: datetime
     run_id: int | None
@@ -243,7 +243,7 @@ class WatchOut(BaseModel):
     enabled: bool
     # the loop thread is alive (it may still be finishing a pass after a stop)
     running: bool
-    # idle | waiting for lock | full | refresh | closing | sleeping | stopping | stopped
+    # idle | waiting for lock | full | refresh | sweep | closing | sleeping | stopping | stopped
     activity: str
     current_slug: str | None
     started_at: datetime | None

@@ -34,7 +34,7 @@ from a ricardo.ch URL (`/de/c/<slug>/`).
 | `GET /categories/{id}/detail-schema` | the JSON Schema that details in this category must match, its own or the closest ancestor's (`defined_by`); null when none applies |
 | `PUT /categories/{id}/detail-schema`, `DELETE ...` | set or remove a category's own detail schema (draft 2020-12); it applies to the subtree unless a closer category has one; stored details are not checked again |
 | `GET /categories/{id}/stats` | count / min / max / mean / median of current prices, split auction vs buy-now |
-| `POST /scrape/{slug}` | queue a crawl (one runs at a time); `mode=refresh` for the cheap incremental pass, `mode=closing` for the final-price pass |
+| `POST /scrape/{slug}` | queue a crawl (one runs at a time); `mode=refresh` for the cheap incremental pass, `mode=closing` for the final-price pass, `mode=sweep` for the price sweep above the floor |
 | `POST /enrich/{id}` | queue one article-page fetch for a crawled listing (one job at a time, tens of seconds), storing its description, images, attributes and offer state, and the verified outcome of a closed listing; sets `enrich_reason=manual` and `enrich_state=queued`, then `done` or `failed`; a rate limit or challenge retries with exponential backoff (`DATADOG_ENRICH_RETRIES`, default 3), and a row left queued by a restart is re-queued by a background sweep (`DATADOG_ENRICH_POLL`); 404 if the listing is unknown |
 | `GET /enrich` | listings an enrichment was requested for, most recently changed first, filter by `state` and `reason` (`manual` or `verify`), with each listing's `outcome` and `outcome_source`; `active` marks one a thread of this API process works on, and `counts` gives the rows per state |
 | `GET /watch` | the watch loop of this API process: config, what it does now (`activity`, `current_slug`, `sleeping_until`, `rate_limited_until`), the last pass per category and its recent log |
@@ -134,7 +134,16 @@ crawl every `--full-every` seconds (default daily) and refreshes in between. `--
 starts it at a fixed Zurich time instead: a full crawl blocks closing passes for up to 25
 minutes, and between 03:00 and 05:00 about 0.1% of auctions end per hour, against 17% between
 20:00 and 21:00. Runs carry
-`kind=full|refresh|closing`; only full runs close missing listings.
+`kind=full|refresh|closing|sweep`; only full runs close missing listings.
+
+**A price sweep catches price changes in the middle of a listing's life.** A refresh sees a
+listing in its first hours and in its last two hours only. A seller who lowers a start price or
+a buy-now price in between stays unseen until the next full crawl. `data-dog sweep <slug>`
+fetches every listing at or above the price floor of the category (see `set-floor`), at one
+request per 60 listings. `watch` runs a sweep after a refresh when no full crawl and no sweep
+of the category started within `DATADOG_PRICE_SWEEP_EVERY` seconds (default 6 h, 0 = never).
+Closing passes continue between the pages of a sweep. A sweep never flags `gone`. A listing
+whose price drops below the floor leaves the sweep, and the next full crawl stores that drop.
 
 **Outcomes come from the last observation first.** Article pages
 (`/de/a/<id>/`) sit behind an interactive Cloudflare challenge that the category pages do not
@@ -169,7 +178,9 @@ withdrawal. Both make the listing vanish before its end date. The article page c
 The page's schema.org data says `SoldOut` in both cases, so the crawler does not use it.
 
 A full crawl that flags a listing `gone` queues a verification when the listing has a buy-now
-option priced at `DATADOG_VERIFY_PRICE_FLOOR` (1000 CHF) or more. A verification is an
+option or an auction priced at `DATADOG_VERIFY_PRICE_FLOOR` (1000 CHF) or more. An auction that
+vanishes early is not always withdrawn: a seller can lower the start price and sell to a bidder
+before the end date. A verification is an
 enrichment with `enrich_reason=verify`. The background sweep of `data-dog serve` runs them, so
 nothing is verified while no API process runs. The sweep obeys these rules:
 
@@ -181,8 +192,8 @@ nothing is verified while no API process runs. The sweep obeys these rules:
   listing vanished, and marks it `failed`.
 * It skips a listing that a crawl sees again, and the crawl drops its verification.
 
-Above 1000 CHF the watched categories lose about 50 buy-now listings a day, and the interval
-allows 48 verifications a day at most. So some verifications expire on busy days. Raise the floor
+Above 1000 CHF the watched categories lose about 50 buy-now listings and about 7 auctions a day,
+and the interval allows 48 verifications a day at most. So some verifications expire on busy days. Raise the floor
 when the `failed` count grows. Set `DATADOG_VERIFY=false` to stop queueing verifications.
 
 A fetched article page replaces the inferred outcome of every `ended` or `gone` listing, from a
@@ -190,8 +201,10 @@ verification or from an enrichment by hand, and sets `outcome_source=verified`:
 
 * `DELETED` gives `withdrawn` and no final price.
 * `BANISHED` gives `banned` and no final price. Ricardo removed the listing for breaching its terms of service.
-* `CLOSED` with at least one unit sold gives `sold`. An ended auction keeps the last bid seen as
-  its final price, or none when the crawler saw no bid. Every other sale gets the buy-now price.
+* `CLOSED` with at least one unit sold gives `sold`. An auction gets the last bid of the page as
+  its final price (`offer.last_bid`, in Rappen), also when it closed before its end date. That
+  bid is added to the price history when no crawl saw it. A stored offer state has no last bid:
+  an ended auction then keeps the last bid seen, or none. Every other sale gets the buy-now price.
 * `CLOSED` with no unit sold gives `withdrawn` for a `gone` listing and `unsold` for an `ended` one.
 * `PUBLISHED` leaves the outcome as it is. A crawl missed the listing twice.
 
@@ -275,7 +288,7 @@ trigram index on the listing titles, so `GET /listings?q=` does not read every t
   `edelmetall-muenzen-41261` search returns mostly `alle-muenzen-82303` listings), so each listing
   also keeps `source_category_id`, the watched category whose search returned it. Close-out and
   `category_id` subtree queries match either.
-* `scrape_runs`: one row per crawl with counters, errors and `kind` (`full`, `refresh` or `closing`).
+* `scrape_runs`: one row per crawl with counters, errors and `kind` (`full`, `refresh`, `closing` or `sweep`).
 * `api_requests`: one row per request the API served (route template, status, duration, client).
 * `watch_config`: the watch loop started from the dashboard and whether it is enabled.
 
@@ -290,7 +303,7 @@ src/data_dog/
   scraper/watch.py   the watch loop, shared by `data-dog watch` and the API
   api/app.py         FastAPI
   api/dashboard.html control plane page, served at /dashboard (plain HTML + JS, no build step)
-  cli.py             data-dog sync-categories | discover | scrape | refresh | closing | watch | serve
+  cli.py             data-dog sync-categories | discover | scrape | refresh | sweep | closing | watch | serve
 tests/               parser tests on a real page fixture, crawler + API tests with a fake client
 ```
 
